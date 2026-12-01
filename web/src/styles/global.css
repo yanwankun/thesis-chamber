@@ -1,0 +1,133 @@
+:root {
+  --paper: #f2f2ec;
+  --sheet: #fbfbf7;
+  --ink: #1b1e1c;
+  --ink-2: #4c514b;
+  --ink-3: #666b63;
+  --rule: #d9dbd2;
+  --rule-2: #c3c7bc;
+  --wash: #e8eae1;
+  --up: #ae3529;
+  --down: #2e6350;
+  --in: #85500f;
+  --out: #3c637f;
+  --rev: #7c817a;
+  --r: 6px;
+}
+
+* { box-sizing: border-box; }
+html, body, #app { min-height: 100%; margin: 0; }
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font: 14px/1.55 "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+}
+
+h1, h2, h3, h4 { margin: 0; font-weight: 600; }
+h1 { font-size: 24px; }
+h2 { font-size: 18px; }
+h3 { font-size: 15px; }
+a { color: inherit; text-decoration: none; }
+
+.num { font-family: "Cascadia Mono", Consolas, monospace; font-variant-numeric: tabular-nums; }
+.pos { color: var(--up); }
+.neg { color: var(--down); }
+.muted { color: var(--ink-3); }
+.missing { color: var(--ink-3); }
+.small { font-size: 12px; }
+.nowrap { white-space: nowrap; }
+.mt { margin-top: 16px; }
+.mb { margin-bottom: 16px; }
+.flex { display: flex; gap: 12px; align-items: center; }
+.wrap { flex-wrap: wrap; }
+.between { justify-content: space-between; }
+.grow { flex: 1 1 auto; min-width: 0; }
+
+.page {
+  padding: 20px 22px 40px;
+}
+.page-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+.page-header p { margin: 6px 0 0; color: var(--ink-3); }
+
+.grid { display: grid; gap: 14px; }
+.grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+
+.card {
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-radius: var(--r);
+  padding: 16px;
+  min-width: 0;
+}
+.card-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.card-title h3 { color: var(--ink-2); }
+
+.metric-value { font-size: 24px; font-weight: 600; }
+.metric-label { color: var(--ink-3); font-size: 12px; margin-bottom: 7px; }
+
+.table-scroll { width: 100%; overflow-x: auto; }
+table.data {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+table.data th {
+  text-align: left;
+  color: var(--ink-3);
+  font-weight: 500;
+  border-bottom: 1px solid var(--rule-2);
+  padding: 9px 10px;
+  white-space: nowrap;
+}
+table.data td {
+  border-bottom: 1px solid var(--rule);
+  padding: 9px 10px;
+  vertical-align: middle;
+}
+table.data tr:last-child td { border-bottom: 0; }
+table.data tr.void td { color: var(--rev); }
+table.data tr.pre td:first-child { border-left: 2px solid #d9c9a8; padding-left: 10px; }
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--ink-2);
+}
+.tag.buy { color: var(--up); }
+.tag.sell, .tag.withdraw { color: var(--down); }
+.tag.deposit { color: var(--in); }
+.tag.reverse { color: var(--out); }
+.tag.pending { color: var(--in); }
+.tag.disabled, .tag.void, .tag.rejected { color: var(--rev); }
+.tag.preview { color: var(--out); }
+
+.empty { padding: 26px; text-align: center; color: var(--ink-3); }
+.error-text { color: var(--up); }
+.toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+.filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+
+.chart-box { width: 100%; height: 300px; }
+.chart-empty { height: 300px; display: flex; align-items: center; justify-content: center; color: var(--ink-3); }
+.disclaimer { color: var(--ink-3); font-size: 12px; line-height: 1.7; }
+
+.pager { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; color: var(--ink-3); }
+.pointer { cursor: pointer; }
+
+@media (max-width: 960px) {
+  .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+  .page { padding: 14px; }
+}
+
+.hover-dismiss {
+  display: inline-flex;
+  min-width: 0;
+}
+

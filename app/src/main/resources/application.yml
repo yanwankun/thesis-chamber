@@ -1,0 +1,50 @@
+spring:
+  application:
+    name: thesis-chamber
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/${MYSQL_DATABASE:thesis_chamber}?useUnicode=true&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: ${MYSQL_USERNAME:root}
+    password: ${MYSQL_PASSWORD:}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 5000
+  flyway:
+    locations: classpath:db/migration
+    baseline-on-migrate: false
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+
+jwt:
+  # HS256 密钥：生产环境通过 JWT_SECRET 环境变量注入 ≥32 字节值
+  secret: ${JWT_SECRET:local-dev-secret-must-be-at-least-32-bytes!!}
+  expiration-seconds: 86400
+
+server:
+  port: 8080
+  servlet:
+    context-path: /api/v1
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: when-authorized
+
+fx:
+  http:
+    enabled: ${FX_HTTP_ENABLED:true}
+    url: ${FX_HTTP_URL:https://currency.example.com/api}
+    url-template: ${FX_HTTP_URL_TEMPLATE:https://{date}.currency-api.pages.dev/v1/currencies/{currency}.json}
+  sync:
+    cron: ${FX_SYNC_CRON:0 20 0 * * *}
+    retry: ${FX_SYNC_RETRY:3}
+    startup-enabled: ${FX_SYNC_STARTUP_ENABLED:true}
+    startup-days: ${FX_SYNC_STARTUP_DAYS:30}
+

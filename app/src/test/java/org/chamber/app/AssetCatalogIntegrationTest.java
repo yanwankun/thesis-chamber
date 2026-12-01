@@ -1,0 +1,183 @@
+package org.chamber.app;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.util.Map;
+import org.chamber.app.asset.AssetService;
+import org.chamber.app.asset.CatalogService;
+import org.chamber.app.asset.dto.AssetCreateRequest;
+import org.chamber.app.asset.dto.AssetResponse;
+import org.chamber.app.asset.dto.AssetUpdateRequest;
+import org.chamber.app.asset.dto.CatalogResponse;
+import org.chamber.app.asset.dto.DictionaryViewResponse;
+import org.chamber.app.web.BizCode;
+import org.chamber.app.web.BizException;
+import org.chamber.portfolio.shared.context.TenantContext;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
+
+/** 020/023～026 验收：身份、准入、软停用、目录三态和管理台字典。 */
+@ActiveProfiles("test")
+@SpringBootTest
+class AssetCatalogIntegrationTest {
+    private static final long USER_ID = 990_101L;
+
+    @Autowired AssetService assetService;
+    @Autowired CatalogService catalogService;
+    @Autowired JdbcTemplate jdbc;
+
+    @BeforeEach
+    void setUp() {
+        jdbc.update("DELETE FROM ast_asset WHERE user_id = ?", USER_ID);
+        TenantContext.set(USER_ID);
+    }
+
+    private void insertAsset(String marketCode, String symbol) {
+        jdbc.update(
+                "INSERT INTO ast_asset (user_id, class_code, market_code, type, symbol, name, currency) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                USER_ID, "STOCK", marketCode, "STOCK", symbol, marketCode + " " + symbol, "CNY");
+    }
+
+    @AfterEach
+    void cleanUp() {
+        jdbc.update("DELETE FROM ast_asset WHERE user_id = ?", USER_ID);
+        jdbc.update("DELETE FROM mkt_instrument WHERE note = ?", "用户录入时自动补充");
+        TenantContext.clear();
+    }
+
+    @Test
+    void createZeroHoldingAssetAndRejectPreviewMarket() {
+        AssetResponse created = assetService.create(new AssetCreateRequest("SSE", "600519.SH", "贵州茅台", "CNY"));
+        assertThat(created.id()).isNotNull();
+        assertThat(created.quantity()).isEqualTo("0.000000");
+        assertThat(created.marketCode()).isEqualTo("SSE");
+        assertThat(created.status()).isEqualTo("ACTIVE");
+        assertThat(created.feedStatus()).isEqualTo("ACTIVE");
+        assertThat(created.klineBackfillScheduled()).isFalse();
+
+        AssetResponse hk = assetService.create(new AssetCreateRequest("HKEX", "09927.HK", "赛力斯", "HKD"));
+        assertThat(hk.marketCode()).isEqualTo("HKEX");
+        assertThat(hk.currency()).isEqualTo("HKD");
+
+        assertThatThrownBy(() -> assetService.create(new AssetCreateRequest("NYSE", "AAPL", "Apple", "USD")))
+                .isInstanceOfSatisfying(BizException.class, e -> assertThat(e.bizCode()).isEqualTo(BizCode.SYMBOL_INVALID));
+        assertThatThrownBy(() -> assetService.create(new AssetCreateRequest(null, "600519", "缺后缀", "CNY")))
+                .isInstanceOfSatisfying(BizException.class, e -> assertThat(e.bizCode()).isEqualTo(BizCode.SYMBOL_INVALID));
+    }
+
+    @Test
+    void createAssetRegistersMissingCatalogInstrument() {
+        jdbc.update("DELETE FROM mkt_instrument WHERE market_code = ? AND symbol = ?", "SSE", "600999.SH");
+
+        AssetResponse created = assetService.create(
+                new AssetCreateRequest("SSE", "600999.SH", "目录外标的", "CNY"));
+
+        Map<String, Object> catalog = jdbc.queryForMap(
+                "SELECT asset_type, display_type, market, provider, state, enabled, note "
+                        + "FROM mkt_instrument WHERE market_code = ? AND symbol = ?",
+                "SSE", "600999.SH");
+        assertThat(catalog)
+                .containsEntry("ASSET_TYPE", "STOCK")
+                .containsEntry("DISPLAY_TYPE", "STOCK")
+                .containsEntry("MARKET", "上交所")
+                .containsEntry("PROVIDER", "CnStockHttpProvider")
+                .containsEntry("STATE", "AVAILABLE")
+                .containsEntry("NOTE", "用户录入时自动补充");
+        assertThat(((Number) catalog.get("ENABLED")).intValue()).isEqualTo(1);
+        assertThat(created.id()).isNotNull();
+    }
+
+    @Test
+    void storedMarketPatternsAcceptCanonicalSymbols() {
+        Map<String, String> symbols = Map.of(
+                "SSE", "601127.SH",
+                "SZSE", "000001.SZ",
+                "BSE", "920001.BJ");
+
+        symbols.forEach((marketCode, symbol) -> {
+            String pattern = jdbc.queryForObject(
+                    "SELECT symbol_pattern FROM mkt_market WHERE market_code = ?",
+                    String.class, marketCode);
+            assertThat(symbol).matches(pattern);
+        });
+    }
+
+    @Test
+    void duplicateAssetReturnsExistingId() {
+        var first = assetService.create(new AssetCreateRequest("SSE", "600519.SH", "贵州茅台", "CNY"));
+        var request = new AssetCreateRequest("SSE", "600519.SH", "重复", "CNY");
+        assertThatThrownBy(() -> assetService.create(request))
+                .isInstanceOfSatisfying(BizException.class, e -> {
+                    assertThat(e.bizCode()).isEqualTo(BizCode.ASSET_EXISTS);
+                    assertThat(e.data()).asInstanceOf(org.assertj.core.api.InstanceOfAssertFactories.MAP)
+                            .containsEntry("existingAssetId", first.id());
+                });
+    }
+
+    @Test
+    void updateFeedStatusRejectsSymbolAndDisableKeepsRow() {
+        var created = assetService.create(new AssetCreateRequest("SSE", "600519.SH", "贵州茅台", "CNY"));
+        var updated = assetService.update(created.id(), new AssetUpdateRequest(null, null, "茅台", null, "PAUSED", null));
+        assertThat(updated.name()).isEqualTo("茅台");
+        assertThat(updated.feedStatus()).isEqualTo("PAUSED");
+        assertThatThrownBy(() -> assetService.update(created.id(),
+                new AssetUpdateRequest(null, "000001.SZ", null, null, null, null)))
+                .isInstanceOfSatisfying(BizException.class, e -> assertThat(e.bizCode()).isEqualTo(BizCode.PARAM_INVALID));
+
+        assetService.disable(created.id());
+        Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM ast_asset WHERE id = ?", Integer.class, created.id());
+        String status = jdbc.queryForObject("SELECT status FROM ast_asset WHERE id = ?", String.class, created.id());
+        assertThat(count).isEqualTo(1);
+        assertThat(status).isEqualTo("DISABLED");
+    }
+
+    @Test
+    void catalogThreeStatesPageTotalIsStable() {
+        var created = assetService.create(new AssetCreateRequest("SSE", "600519.SH", "贵州茅台", "CNY"));
+        CatalogResponse page1 = catalogService.defaultView(USER_ID, null, null, "ALL", 1, 1);
+        CatalogResponse page2 = catalogService.defaultView(USER_ID, null, null, "ALL", 2, 1);
+        assertThat(page1.total()).isEqualTo(page2.total());
+        assertThat(page1.counts().total()).isEqualTo(page1.total());
+        assertThat(page1.items()).hasSize(1);
+        assertThat(page1.items().get(0).state()).isEqualTo("IN_USE");
+        assertThat(page1.items().get(0).assetId()).isEqualTo(created.id());
+        assertThat(page1.items().get(0).feedStatus()).isEqualTo("ACTIVE");
+        assertThat(page1.items().get(0).quantity()).isEqualTo("0.000000");
+
+        CatalogResponse typeFiltered = catalogService.defaultView(USER_ID, "茅台", "STOCK", "ALL", 1, 20);
+        assertThat(typeFiltered.total()).isEqualTo(1);
+        assertThat(typeFiltered.items()).allSatisfy(item -> assertThat(item.assetType()).isEqualTo("STOCK"));
+
+        CatalogResponse pausedFiltered = catalogService.defaultView(USER_ID, null, null, "ALL", "PAUSED", 1, 20);
+        assertThat(pausedFiltered.total()).isZero();
+        assertThat(pausedFiltered.counts().inUse()).isEqualTo(page1.counts().inUse());
+
+        CatalogResponse activeFiltered = catalogService.defaultView(USER_ID, null, null, "ALL", "ACTIVE", 1, 20);
+        assertThat(activeFiltered.items()).anySatisfy(item -> {
+            assertThat(item.assetId()).isEqualTo(created.id());
+            assertThat(item.feedStatus()).isEqualTo("ACTIVE");
+        });
+    }
+
+    @Test
+    void dictionaryViewContainsRawAndResolvedSessionWithoutTenantData() {
+        DictionaryViewResponse view = catalogService.dictionaryView();
+        assertThat(view.types()).extracting(t -> t.code()).contains("STOCK", "GOLD", "CRYPTO");
+        var stockMarket = view.types().stream().filter(t -> "STOCK".equals(t.code())).findFirst().orElseThrow()
+                .markets().stream().filter(m -> "SSE".equals(m.marketCode())).findFirst().orElseThrow();
+        assertThat(stockMarket.sessionConfig()).contains("\"intervals\"");
+        assertThat(stockMarket.session()).contains("09:30");
+        assertThat(stockMarket.sessionSource()).isEqualTo("MARKET");
+    }
+}
+
+
+
+
+

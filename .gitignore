@@ -1,0 +1,80 @@
+# Operating system
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# IDE and editor
+.idea/
+*.iml
+.vscode/
+.fleet/
+.history/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+
+# Machine-specific Maven settings
+.mvn-local-settings.xml
+.mvn/timing.properties
+
+# Java / Maven
+target/
+.m2repo/
+*.class
+hs_err_pid*
+replay_pid*
+dependency-reduced-pom.xml
+.flattened-pom.xml
+
+# Node / Vue / Vite
+node_modules/
+web/node_modules/
+web/.npm-cache/
+web/node_modules/.vite/
+web/dist/
+web/coverage/
+dist/
+coverage/
+.nyc_output/
+*.tsbuildinfo
+vite.config.*.timestamp-*
+.vite/
+
+# Logs and runtime files
+logs/
+*.log
+*.pid
+*.out
+*.err
+
+# Temporary and generated files
+tmp/
+temp/
+*.tmp
+*.bak
+*.orig
+*.rej
+*.swp
+*.swo
+*~
+
+# Local databases and exports
+*.sqlite
+*.sqlite3
+*.db
+*.h2.db
+
+# Local AI workspace and ad-hoc maintenance scripts
+.workbuddy/
+/_x.py
+/_audit_sync.js
+
+# Prelaunch runtime output and database backups
+/prelaunch-acceptance/backups/

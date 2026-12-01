@@ -1,0 +1,383 @@
+package org.chamber.app.valuation;
+
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
+import org.chamber.app.asset.AstAsset;
+import org.chamber.app.asset.AstAssetMapper;
+import org.chamber.app.asset.AstCashAccount;
+import org.chamber.app.asset.AstCashAccountMapper;
+import org.chamber.app.ledger.AstCashFlow;
+import org.chamber.app.ledger.AstCashFlowMapper;
+import org.chamber.app.ledger.AstLedgerBaseline;
+import org.chamber.app.ledger.AstLedgerBaselineMapper;
+import org.chamber.app.ledger.AstTrade;
+import org.chamber.app.ledger.AstTradeMapper;
+import org.chamber.app.ledger.FinancialDayService;
+import org.chamber.app.ledger.LedgerCalculationService;
+import org.chamber.app.market.MktKline;
+import org.chamber.app.market.MktKlineMapper;
+import org.chamber.portfolio.shared.context.TenantContext;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Propagation;
+
+/**
+ * 077/078：整点估值与用户级 EOD。
+ * 两个用户同一标的共用 PriceService 的全局快照；PAUSED/DISABLED 不参与本轮取价。
+ */
+@Service
+public class HourlyValuationWorker {
+    private static final Logger log = LoggerFactory.getLogger(HourlyValuationWorker.class);
+
+    private final AstAssetMapper assetMapper;
+    private final AstCashAccountMapper accountMapper;
+    private final AstTradeMapper tradeMapper;
+    private final AstCashFlowMapper cashFlowMapper;
+    private final AstLedgerBaselineMapper baselineMapper;
+    private final ValuationSnapshotService valuationService;
+    private final ValValuationSnapshotMapper valuationMapper;
+    private final FinancialDayService financialDayService;
+    private final LedgerCalculationService calculator;
+    private final ValuationTaskLock taskLock;
+    private final ObjectMapper objectMapper;
+    private final MktKlineMapper klineMapper;
+
+    public HourlyValuationWorker(AstAssetMapper assetMapper,
+                                 AstCashAccountMapper accountMapper,
+                                 AstTradeMapper tradeMapper,
+                                 AstCashFlowMapper cashFlowMapper,
+                                 AstLedgerBaselineMapper baselineMapper,
+                                 ValuationSnapshotService valuationService,
+                                 ValValuationSnapshotMapper valuationMapper,
+                                 FinancialDayService financialDayService,
+                                 LedgerCalculationService calculator,
+                                 ValuationTaskLock taskLock, ObjectMapper objectMapper,
+                                 MktKlineMapper klineMapper) {
+        this.assetMapper = assetMapper;
+        this.accountMapper = accountMapper;
+        this.tradeMapper = tradeMapper;
+        this.cashFlowMapper = cashFlowMapper;
+        this.baselineMapper = baselineMapper;
+        this.valuationService = valuationService;
+        this.valuationMapper = valuationMapper;
+        this.financialDayService = financialDayService;
+        this.calculator = calculator;
+        this.taskLock = taskLock;
+        this.objectMapper = objectMapper;
+        this.klineMapper = klineMapper;
+    }
+
+    @Scheduled(cron = "${market.valuation.hourly-cron:0 0 * * * *}", zone = "Asia/Shanghai")
+    @Transactional
+    public void hourly() {
+        boolean accepted = taskLock.tryRun(() -> publish(LocalDateTime.now(), false));
+        if (!accepted) {
+            log.info("hourly valuation skipped: another valuation task holds the lock");
+        }
+    }
+
+    @Scheduled(cron = "${market.valuation.eod-cron:0 */10 * * * *}", zone = "Asia/Shanghai")
+    @Transactional
+    public void publishDueEod() {
+        boolean accepted = taskLock.tryRun(() -> publish(LocalDateTime.now(), true));
+        if (!accepted) {
+            log.info("EOD valuation skipped: another valuation task holds the lock");
+        }
+    }
+
+    @Transactional
+    public boolean publish(LocalDateTime at, boolean eodOnly) {
+        List<Long> userIds = assetMapper.selectActiveUserIds().stream().distinct().toList();
+        boolean allOk = true;
+        for (Long userId : userIds) {
+            TenantContext.set(userId);
+            try {
+                publishUser(userId, at, eodOnly);
+            } catch (Exception failure) {
+                allOk = false;
+                log.warn("hourly valuation failed user={} reason={}", userId, failure.getMessage());
+            } finally {
+                TenantContext.clear();
+            }
+        }
+        return allOk;
+    }
+
+    /** 098 历史重算入口：只复用已锁定行情/汇率，禁止实时 Provider 补数。 */
+    @Transactional
+    public boolean publishHistorical(LocalDateTime at) {
+        List<Long> userIds = assetMapper.selectActiveUserIds().stream().distinct().toList();
+        boolean allOk = true;
+        for (Long userId : userIds) {
+            TenantContext.set(userId);
+            try {
+                List<AstAsset> assets = assetMapper.selectList(new QueryWrapper<AstAsset>()
+                        .eq("status", "ACTIVE").orderByAsc("id"));
+                assets = assets.stream().filter(item -> "ACTIVE".equals(item.getFeedStatus())).toList();
+                List<AstCashAccount> accounts = accountMapper.selectList(new QueryWrapper<AstCashAccount>()
+                        .orderByAsc("id"));
+                if (assets.isEmpty() && accounts.isEmpty()) {
+                    continue;
+                }
+                var events = events(userId);
+                if (!hasTradingBar(assets, events, accounts, at.truncatedTo(java.time.temporal.ChronoUnit.HOURS))
+                        && valuationMapper.selectCount(new QueryWrapper<ValValuationSnapshot>()
+                        .eq("is_current", 1).eq("captured_at", at)) == 0) {
+                    continue;
+                }
+                var state = replayUntil(events, accounts, at);
+                publishHistoricalUser(userId, 0L, at, assets, accounts, events, state);
+            } catch (Exception failure) {
+                allOk = false;
+                log.warn("historical valuation failed user={} at={} reason={}",
+                        userId, at, failure.getMessage());
+                throw failure;
+            } finally {
+                TenantContext.clear();
+            }
+        }
+        return allOk;
+    }
+
+    /** 补录发布后重算现有时点，只在已有已收盘小时 K 线的交易时段新增整点。 */
+    @Transactional(propagation = Propagation.REQUIRES_NEW, noRollbackFor = org.chamber.app.web.BizException.class)
+    public void backfillUser(long userId, long batchId, LocalDateTime from, LocalDateTime to) {
+        Long previousUserId = TenantContext.currentUserIdOrNull();
+        TenantContext.set(userId);
+        try {
+            List<AstAsset> assets = assetMapper.selectList(new QueryWrapper<AstAsset>()
+                    .eq("status", "ACTIVE").orderByAsc("id"));
+            assets = assets.stream().filter(item -> "ACTIVE".equals(item.getFeedStatus())).toList();
+            List<AstCashAccount> accounts = accountMapper.selectList(new QueryWrapper<AstCashAccount>()
+                    .orderByAsc("id"));
+            if (assets.isEmpty() && accounts.isEmpty()) return;
+            List<LedgerCalculationService.LedgerEvent> events = events(userId);
+            java.util.SortedSet<LocalDateTime> times = new java.util.TreeSet<>();
+            List<ValValuationSnapshot> existing = valuationMapper.selectList(new QueryWrapper<ValValuationSnapshot>()
+                    .eq("is_current", 1).ge("captured_at", from.truncatedTo(java.time.temporal.ChronoUnit.HOURS))
+                    .le("captured_at", to));
+            existing.forEach(snapshot -> times.add(snapshot.getCapturedAt()));
+            Set<LocalDateTime> valuedHours = existing.stream()
+                    .map(ValValuationSnapshot::getCapturedAt)
+                    .filter(at -> at.getMinute() == 0 && at.getSecond() == 0)
+                    .map(at -> at.truncatedTo(java.time.temporal.ChronoUnit.HOURS))
+                    .collect(Collectors.toSet());
+            LocalDateTime hour = from.truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+            LocalDateTime lastClosedHour = to.truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+            while (hour.isBefore(lastClosedHour)) {
+                if (!valuedHours.contains(hour) && hasTradingBar(assets, events, accounts, hour)) {
+                    times.add(hour);
+                }
+                hour = hour.plusHours(1);
+            }
+            for (LocalDateTime at : times) {
+                try {
+                    publishHistoricalUser(userId, batchId, at, assets, accounts, events,
+                            replayUntil(events, accounts, at));
+                } catch (org.chamber.app.web.BizException missingQuote) {
+                    if (missingQuote.bizCode() != org.chamber.app.web.BizCode.MARKET_DATA_INCOMPLETE) throw missingQuote;
+                    log.info("historical valuation skipped user={} at={} reason={}", userId, at,
+                            missingQuote.getMessage());
+                }
+            }
+        } finally {
+            if (previousUserId == null) TenantContext.clear();
+            else TenantContext.set(previousUserId);
+        }
+    }
+
+    private boolean hasTradingBar(List<AstAsset> assets,
+                                  List<LedgerCalculationService.LedgerEvent> events,
+                                  List<AstCashAccount> accounts, LocalDateTime hour) {
+        var state = replayUntil(events, accounts, hour.plusHours(1).minusNanos(1));
+        for (AstAsset asset : assets) {
+            var position = state.assets().get(asset.getId());
+            if (position == null || position.quantity.signum() <= 0) continue;
+            if (klineMapper.selectCount(new QueryWrapper<MktKline>()
+                    .eq("market_code", asset.getMarketCode()).eq("symbol", asset.getSymbol())
+                    .eq("interval_code", "1H").eq("bucket_start", hour).eq("closed", 1)) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void publishHistoricalUser(long userId, long batchId, LocalDateTime at,
+                                       List<AstAsset> assets, List<AstCashAccount> accounts,
+                                       List<LedgerCalculationService.LedgerEvent> events,
+                                       LedgerCalculationService.ReplayResult state) {
+        List<AstAsset> historicalAssets = assetsAt(assets, state);
+        if (historicalAssets.stream().filter(asset -> asset.getQuantity().signum() > 0)
+                .anyMatch(asset -> !valuationService.canResolveStored(asset, at))) {
+            log.debug("historical valuation skipped for missing stored price user={} at={}", userId, at);
+            return;
+        }
+        int attempt = valuationMapper.selectList(new QueryWrapper<ValValuationSnapshot>()
+                .eq("user_id", userId).eq("captured_at", at).eq("batch_id", batchId))
+                .stream().map(ValValuationSnapshot::getAttemptNo).max(Integer::compareTo).orElse(-1) + 1;
+        var bundle = valuationService.buildCandidate(userId, batchId, attempt, at,
+                historicalAssets, accounts, events, state);
+        valuationService.publishCandidate(bundle.valuation(), bundle.holdings());
+    }
+
+    private List<AstAsset> assetsAt(List<AstAsset> assets, LedgerCalculationService.ReplayResult state) {
+        List<AstAsset> historicalAssets = new ArrayList<>();
+        for (AstAsset asset : assets) {
+            AstAsset copy = new AstAsset();
+            copy.setId(asset.getId());
+            copy.setMarketCode(asset.getMarketCode());
+            copy.setClassCode(asset.getClassCode());
+            copy.setSymbol(asset.getSymbol());
+            copy.setCurrency(asset.getCurrency());
+            copy.setFeedStatus(asset.getFeedStatus());
+            var position = state.assets().get(asset.getId());
+            copy.setQuantity(position == null ? BigDecimal.ZERO : position.quantity);
+            copy.setAvgCost(position == null ? BigDecimal.ZERO : position.avgCost);
+            copy.setCostBasis(position == null ? BigDecimal.ZERO : position.costBasis);
+            historicalAssets.add(copy);
+        }
+        return historicalAssets;
+    }
+
+    private void publishUser(long userId, LocalDateTime requestedAt, boolean eodOnly) {
+        List<AstAsset> assets = assetMapper.selectList(new QueryWrapper<AstAsset>()
+                .eq("status", "ACTIVE").orderByAsc("id"));
+        assets = assets.stream().filter(item -> "ACTIVE".equals(item.getFeedStatus())).toList();
+        List<AstCashAccount> accounts = accountMapper.selectList(new QueryWrapper<AstCashAccount>()
+                .orderByAsc("id"));
+        if (assets.isEmpty() && accounts.isEmpty()) {
+            return;
+        }
+        LocalDateTime capturedAt = eodOnly ? eodBoundary(assets, requestedAt) : requestedAt;
+        if (capturedAt == null) {
+            return;
+        }
+        if (hasEod(assets, capturedAt.toLocalDate())
+                || valuationMapper.selectCount(new QueryWrapper<ValValuationSnapshot>()
+                        .eq("captured_at", capturedAt)) > 0) {
+            return;
+        }
+        var events = events(userId);
+        if (!eodOnly && !hasTradingBar(assets, events, accounts,
+                capturedAt.truncatedTo(java.time.temporal.ChronoUnit.HOURS))) return;
+        var state = replayUntil(events, accounts, capturedAt);
+        List<AstAsset> valuedAssets = assetsAt(assets, state);
+        if (!eodOnly && valuedAssets.stream().noneMatch(item -> item.getQuantity().signum() > 0)) return;
+        valuationService.buildAndPublish(userId, 0L, capturedAt, valuedAssets, accounts, events, state);
+        if (eodOnly) {
+            markEod(capturedAt);
+        }
+    }
+
+    private LocalDateTime eodBoundary(List<AstAsset> assets, LocalDateTime now) {
+        LocalDateTime latest = null;
+        for (AstAsset asset : assets) {
+            var boundary = financialDayService.latestSettlement(
+                    asset.getMarketCode(), asset.getClassCode(), now).orElse(null);
+            if (boundary != null && (latest == null || boundary.capturedAt().isAfter(latest))) {
+                latest = boundary.capturedAt();
+            }
+        }
+        if (latest == null || latest.isAfter(now)) {
+            return null;
+        }
+        return latest;
+    }
+
+    private boolean hasEod(List<AstAsset> assets, java.time.LocalDate businessDate) {
+        return valuationMapper.selectCount(new QueryWrapper<ValValuationSnapshot>()
+                .eq("is_current", 1).eq("is_eod", 1).eq("cur_eod_date", businessDate)) > 0;
+    }
+
+    private void markEod(LocalDateTime capturedAt) {
+        ValValuationSnapshot latest = valuationMapper.selectOne(new QueryWrapper<ValValuationSnapshot>()
+                .eq("is_current", 1).eq("captured_at", capturedAt)
+                .orderByDesc("id").last("LIMIT 1"));
+        if (latest != null) {
+            latest.setIsEod(1);
+            latest.setCurEodDate(latest.getBusinessDate());
+            valuationMapper.updateById(latest);
+        }
+    }
+
+    private List<LedgerCalculationService.LedgerEvent> events(long userId) {
+        List<LedgerCalculationService.LedgerEvent> events = new ArrayList<>();
+        for (AstCashAccount account : accountMapper.selectList(new QueryWrapper<AstCashAccount>().orderByAsc("id"))) {
+            events.add(new LedgerCalculationService.LedgerEvent(LedgerCalculationService.LedgerEvent.OPENING,
+                    account.getId(), account.getOpenedAt(), "OPENING", null, account.getId(),
+                    account.getOpeningBalance(), null, null, null, null, account.getId()));
+        }
+        List<AstTrade> trades = tradeMapper.selectList(new QueryWrapper<AstTrade>()
+                .orderByAsc("traded_at").orderByAsc("id"));
+        for (AstTrade row : trades) {
+            events.add(new LedgerCalculationService.LedgerEvent(
+                    LedgerCalculationService.LedgerEvent.TRADE, row.getId(), row.getTradedAt(), row.getSide(),
+                    row.getAssetId(), row.getCashAccountId(), row.getQty(), row.getPrice(), row.getFee(),
+                    row.getReverseOf(), row.getVoidedAt(), row.getId()));
+        }
+        List<AstCashFlow> flows = cashFlowMapper.selectList(new QueryWrapper<AstCashFlow>()
+                .orderByAsc("occurred_at").orderByAsc("id"));
+        for (AstCashFlow row : flows) {
+            events.add(new LedgerCalculationService.LedgerEvent(
+                    LedgerCalculationService.LedgerEvent.CASH_FLOW, row.getId(), row.getOccurredAt(),
+                    row.getType(), null, row.getCashAccountId(), row.getAmount(), null, null,
+                    row.getReverseOf(), row.getVoidedAt(), row.getId()));
+        }
+        // CASH 锚点保证校准后余额重放可比；POSITION 当前数量由 ast_asset 传入。
+        Set<Long> reverted = baselineMapper.selectList(new QueryWrapper<AstLedgerBaseline>()
+                .eq("action", "REVERT").isNotNull("revert_of_batch_id")).stream()
+                .map(AstLedgerBaseline::getRevertOfBatchId).collect(Collectors.toSet());
+        for (AstLedgerBaseline row : baselineMapper.selectList(new QueryWrapper<AstLedgerBaseline>()
+                .eq("action", "CALIBRATE").orderByAsc("baseline_at").orderByAsc("id"))) {
+            if (reverted.contains(row.getBatchId())) continue;
+            try {
+                var after = objectMapper.readTree(row.getAfterJson());
+                boolean cash = "CASH".equals(row.getSubjectType());
+                events.add(new LedgerCalculationService.LedgerEvent(
+                        cash ? LedgerCalculationService.LedgerEvent.CASH_ANCHOR
+                                : LedgerCalculationService.LedgerEvent.POSITION_ANCHOR,
+                        row.getId(), row.getBaselineAt(), "ANCHOR",
+                        cash ? null : row.getSubjectId(), cash ? row.getSubjectId() : null,
+                        cash ? null : new BigDecimal(after.path("qty").asText()),
+                        new BigDecimal(after.path(cash ? "balance" : "avgCost").asText()),
+                        null, null, null, 100 + row.getId()));
+            } catch (Exception invalid) {
+                throw new IllegalStateException("校准锚点数据无效: " + row.getId(), invalid);
+            }
+        }
+        return events;
+    }
+
+    private LedgerCalculationService.ReplayResult replayUntil(List<LedgerCalculationService.LedgerEvent> events,
+                                                              List<AstCashAccount> accounts,
+                                                              LocalDateTime at) {
+        Map<Long, BigDecimal> openings = new HashMap<>();
+        Map<Long, LocalDateTime> opened = new HashMap<>();
+        for (AstCashAccount account : accounts) {
+            openings.put(account.getId(), account.getOpeningBalance());
+            opened.put(account.getId(), account.getOpenedAt());
+        }
+        List<LedgerCalculationService.LedgerEvent> bounded = events.stream()
+                .filter(event -> !event.occurredAt().isAfter(at)).toList();
+        return calculator.replay(bounded, openings, opened, Map.of());
+    }
+}
+
+
+
+
+
+
+
