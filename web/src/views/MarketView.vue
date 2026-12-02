@@ -171,7 +171,7 @@ const entryDialog = reactive<{ visible: boolean; source: string; id?: number | n
 const assetId = computed(() => Number(route.params.assetId));
 const source = computed(() => String(route.query.source ?? 'overview'));
 const sourceText = computed(() => ({
-  overview: '总览', assets: '持仓', returns: '收益', catalog: '资产目录'
+  overview: '总览', assets: '持仓', returns: '收益', catalog: '资产目录', favorites: '我的收藏'
 })[source.value] ?? '来源页');
 const bars = computed(() => toArray<Record<string, any>>(kline.value.bars));
 const valuationPoints = computed(() => toArray<Record<string, any>>(valuationCurve.value.points));
@@ -362,7 +362,7 @@ onMounted(() => {
 }
 
 .asset-switcher {
-  width: min(380px, calc(100vw - 64px));
+  width: min(260px, calc(100vw - 64px));
 }
 
 .watch-list { display: grid; gap: 8px; }

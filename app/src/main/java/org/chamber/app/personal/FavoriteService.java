@@ -3,6 +3,7 @@ package org.chamber.app.personal;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import org.chamber.app.asset.AstAssetMapper;
 import org.chamber.app.market.MktMarketMapper;
+import org.chamber.app.market.PriceService;
 import org.chamber.app.personal.dto.FavoriteDetailResponse;
 import org.chamber.app.personal.dto.FavoriteGroupRequest;
 import org.chamber.app.personal.dto.FavoriteItemsRequest;
@@ -15,6 +16,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -35,15 +38,18 @@ public class FavoriteService {
     private final UsrFavoriteItemMapper itemMapper;
     private final MktMarketMapper marketMapper;
     private final JdbcTemplate jdbcTemplate;
+    private final PriceService priceService;
 
     public FavoriteService(UsrFavoriteListMapper listMapper,
                            UsrFavoriteItemMapper itemMapper,
                            MktMarketMapper marketMapper,
-                           JdbcTemplate jdbcTemplate) {
+                           JdbcTemplate jdbcTemplate,
+                           PriceService priceService) {
         this.listMapper = listMapper;
         this.itemMapper = itemMapper;
         this.marketMapper = marketMapper;
         this.jdbcTemplate = jdbcTemplate;
+        this.priceService = priceService;
     }
 
     public FavoriteListResponse list() {
@@ -224,11 +230,12 @@ public class FavoriteService {
         }
         Map<String, AssetRef> result = new HashMap<>();
         jdbcTemplate.query("""
-                SELECT id, market_code, symbol, type, name, currency
+                SELECT id, market_code, symbol, type, name, currency, class_code, quantity
                 FROM ast_asset WHERE user_id = ? AND (%s)
                 """.formatted(String.join(" OR ", predicates)), rs -> {
             AssetRef ref = new AssetRef(rs.getLong("id"), rs.getString("type"),
-                    rs.getString("name"), rs.getString("currency"));
+                    rs.getString("name"), rs.getString("currency"),
+                    rs.getString("class_code"), rs.getBigDecimal("quantity"));
             result.put(rs.getString("market_code") + "|" + rs.getString("symbol"), ref);
         }, args.toArray());
         return result;
@@ -274,9 +281,28 @@ public class FavoriteService {
         String provider = instrument == null ? null : instrument.provider();
         String state = asset != null ? "IN_USE" : instrument == null ? null : instrument.state();
         boolean resolved = asset != null || instrument != null;
+        String lastPrice = null;
+        String quantity = null;
+        if (asset != null) {
+            lastPrice = latestPrice(row, asset);
+            quantity = asset.quantity() == null ? null
+                    : asset.quantity().setScale(6, RoundingMode.HALF_UP).toPlainString();
+        }
         return new FavoriteDetailResponse.Item(row.getId(), row.getMarketCode(), assetType,
                 row.getSymbol(), asset == null ? null : asset.id(), name, unit, currency,
-                provider, state, resolved, instrument == null, row.getSortNo());
+                provider, state, resolved, instrument == null, row.getSortNo(),
+                lastPrice, quantity);
+    }
+
+    /** 账本最新价：复用 PriceService 本地快照解析；缺价返回 null，不阻断列表。 */
+    private String latestPrice(UsrFavoriteItem row, AssetRef asset) {
+        try {
+            PriceService.ResolvedPrice price = priceService.resolve(row.getMarketCode(),
+                    asset.classCode(), row.getSymbol(), asset.currency(), LocalDateTime.now(), false);
+            return price.price().setScale(6, RoundingMode.HALF_UP).toPlainString();
+        } catch (BizException missing) {
+            return null;
+        }
     }
 
     private FavoriteListResponse.Group toGroup(UsrFavoriteList row, long count) {
@@ -299,7 +325,8 @@ public class FavoriteService {
         return new BizException(BizCode.PARAM_INVALID, "收藏分组名已存在");
     }
 
-    private record AssetRef(long id, String type, String name, String currency) {}
+    private record AssetRef(long id, String type, String name, String currency,
+                            String classCode, BigDecimal quantity) {}
     private record InstrumentRef(String assetType, String name, String currency,
                                  String unit, String provider, String state) {}
 }

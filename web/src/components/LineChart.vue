@@ -72,10 +72,10 @@
       />
 
       <g :clip-path="`url(#${clipId})`">
-        <polyline
+        <path
           v-for="(segment, index) in carrySegments"
           :key="'carry-' + index"
-          :points="segment.map(point => point.x + ',' + point.y).join(' ')"
+          :d="segmentPath(segment, true)"
           fill="none"
           stroke="#3c637f"
           stroke-width="2"
@@ -84,10 +84,10 @@
           stroke-dasharray="5 6"
           class="carry-line"
         />
-        <polyline
+        <path
           v-for="(segment, index) in segments"
           :key="'line-' + index"
-          :points="segment.map(point => point.x + ',' + point.y).join(' ')"
+          :d="segmentPath(segment)"
           fill="none"
           stroke="#3c637f"
           stroke-width="2"
@@ -173,7 +173,8 @@
         <g
           v-for="mark in operationAggregates"
           :key="'op-agg-' + mark.key"
-          class="op-aggregate"
+          class="op-aggregate pointer"
+          @click.stop="emitOperation(mark.op)"
         >
           <rect :x="mark.x - 14" :y="mark.y - 9" width="28" height="18" rx="2" />
           <text :x="mark.x" :y="mark.y + 3.5" text-anchor="middle">+{{ mark.count }}</text>
@@ -285,6 +286,7 @@ interface OperationAggregate {
   x: number;
   y: number;
   count: number;
+  op: Record<string, any>;
 }
 
 let chartSequence = 0;
@@ -297,12 +299,14 @@ const props = withDefaults(defineProps<{
   height?: number;
   calibrations?: unknown;
   operations?: unknown;
+  curveMode?: 'line' | 'step';
 }>(), {
   xKey: 'bucketStart',
   yKey: 'value',
   height: 300,
   calibrations: () => [],
-  operations: () => []
+  operations: () => [],
+  curveMode: 'line'
 });
 
 const emit = defineEmits<{
@@ -315,7 +319,7 @@ const root = ref<HTMLElement | null>(null);
 const chartWidth = ref(0);
 const chartHeight = computed(() => Math.max(220, Number(props.height) || 300));
 const plotLeft = 64;
-const plotRight = 18;
+const plotRight = 32;
 const plotTop = 18;
 const plotBottom = 46;
 let resizeObserver: ResizeObserver | null = null;
@@ -447,15 +451,18 @@ const bounds = computed(() => {
   const min = Math.min(...boundsValues.value);
   const max = Math.max(...boundsValues.value);
   const rawSpan = max - min;
-  const padding = rawSpan * 0.08;
-  // 单边数据不向另一侧扩出假零轴：现金余额非负时，不应显示负数刻度。
+  // 窄幅恒值时按量级取 2% 余量，避免除零与恒值线贴边。
+  const padding = rawSpan > 0 ? rawSpan * 0.08 : Math.max(Math.abs(max) * 0.02, 0.00000001);
+  // 非负数据下界不越过 0（保留“现金余额不显示负刻度”意图）；
+  // 数据远离零轴时收缩到数据区间附近，避免窄幅曲线被 0 基线压成顶部直线。
   if (rawSpan === 0) {
-    const lower = min >= 0 ? 0 : min - padding;
+    const lower = min >= 0 ? Math.max(0, min - padding) : min - padding;
+    // 全零数据需保证 span > 0，否则 yAt 除零。
     const upper = max <= 0 ? (min >= 0 ? Math.max(max + padding, 0.00000001) : 0) : max + padding;
     return { min: lower, max: upper, span: upper - lower };
   }
-  const lower = min >= 0 ? 0 : min - padding;
-  const upper = max <= 0 ? 0 : max + padding;
+  const lower = min >= 0 ? Math.max(0, min - padding) : min - padding;
+  const upper = max <= 0 ? Math.min(0, max + padding) : max + padding;
   return { min: lower, max: upper, span: upper - lower };
 });
 
@@ -480,6 +487,21 @@ const plotted = computed<Plotted[]>(() => {
   });
 });
 
+function segmentPath(points: Plotted[], carried = false): string {
+  if (!points.length) return '';
+  const step = props.curveMode === 'step';
+  let path = `M${points[0].x} ${points[0].y}`;
+  for (let index = 1; index < points.length; index += 1) {
+    const point = points[index];
+    if (step) {
+      // 余额按事件跳变：先维持前值，再在新时点垂直切换。
+      path += ` H${point.x} V${point.y}`;
+    } else {
+      path += ` L${point.x} ${point.y}`;
+    }
+  }
+  return path;
+}
 const segments = computed(() => {
   const result: Plotted[][] = [];
   let current: Plotted[] = [];
@@ -547,7 +569,7 @@ const calibrationMarks = computed<CalibrationMark[]>(() => {
     const prevX = index > 0 ? xAt(index - 1) : x;
     const month = String(baseline.getMonth() + 1).padStart(2, '0');
     const day = String(baseline.getDate()).padStart(2, '0');
-    const anchorRight = x > plotLeft + plotWidth.value - 95;
+    const anchorRight = x > plotLeft + plotWidth.value - 64;
     result.push({
       key: String(calibration.batchId ?? calibration.baselineAt ?? result.length),
       x,
@@ -587,8 +609,7 @@ function operationBucketIndex(row: Record<string, any>): number {
   return bucketIndexByTime.value.get(bucket.getTime()) ?? -1;
 }
 
-const operationMarks = computed<OperationMark[]>(() => {
-  if (!displayRows.value.length) return [];
+const operationGroups = computed(() => {
   const groups = new Map<number, Record<string, any>[]>();
   for (const operation of toArray<Record<string, any>>(props.operations)) {
     const kind = String(operation.kind ?? '').toUpperCase();
@@ -599,24 +620,27 @@ const operationMarks = computed<OperationMark[]>(() => {
     list.push(operation);
     groups.set(index, list);
   }
-
+  return groups;
+});
+const operationMarks = computed<OperationMark[]>(() => {
+  if (!displayRows.value.length) return [];
   const result: OperationMark[] = [];
-  for (const [index, list] of groups) {
+  for (const [index, list] of operationGroups.value) {
+    if (list.length !== 1) continue;
+    const operation = list[0];
+    const kind = String(operation.kind ?? '').toUpperCase();
     const value = numericValue(displayRows.value[index][props.yKey]);
     const anchorY = value === null ? plotTop + plotHeight.value / 2 : yAt(value);
     const direction = anchorY > plotTop + plotHeight.value / 2 ? -1 : 1;
-    list.slice(0, 3).forEach((operation, position) => {
-      const kind = String(operation.kind ?? '').toUpperCase();
-      const y = clampNumber(anchorY + direction * (18 + position * 17), plotTop + 10, plotTop + plotHeight.value - 10);
-      result.push({
-        key: String(operation.id ?? operation.entryId ?? `${index}-${position}`),
-        kind,
-        label: OPERATION_LABELS[kind] ?? kind.slice(0, 2),
-        x: xAt(index),
-        y,
-        flip: xAt(index) > plotLeft + plotWidth.value - 72,
-        op: operation
-      });
+    const y = clampNumber(anchorY + direction * 18, plotTop + 10, plotTop + plotHeight.value - 10);
+    result.push({
+      key: String(operation.id ?? operation.entryId ?? `${index}-single`),
+      kind,
+      label: OPERATION_LABELS[kind] ?? kind.slice(0, 2),
+      x: xAt(index),
+      y,
+      flip: xAt(index) > plotLeft + plotWidth.value - 64,
+      op: operation
     });
   }
   return result;
@@ -624,29 +648,23 @@ const operationMarks = computed<OperationMark[]>(() => {
 
 const operationAggregates = computed<OperationAggregate[]>(() => {
   if (!displayRows.value.length) return [];
-  const groups = new Map<number, Record<string, any>[]>();
-  for (const operation of toArray<Record<string, any>>(props.operations)) {
-    const kind = String(operation.kind ?? '').toUpperCase();
-    if (!(kind in OPERATION_LABELS)) continue;
-    const index = operationBucketIndex(operation);
-    if (index < 0) continue;
-    const list = groups.get(index) ?? [];
-    list.push(operation);
-    groups.set(index, list);
-  }
-
   const result: OperationAggregate[] = [];
-  for (const [index, list] of groups) {
-    if (list.length <= 3) continue;
+  for (const [index, list] of operationGroups.value) {
+    if (list.length <= 1) continue;
     const value = numericValue(displayRows.value[index][props.yKey]);
     const anchorY = value === null ? plotTop + plotHeight.value / 2 : yAt(value);
     const direction = anchorY > plotTop + plotHeight.value / 2 ? -1 : 1;
-    const y = clampNumber(anchorY + direction * (18 + 3 * 17), plotTop + 10, plotTop + plotHeight.value - 10);
-    result.push({ key: `agg-${index}`, x: xAt(index), y, count: list.length - 3 });
+    const y = clampNumber(anchorY + direction * 18, plotTop + 10, plotTop + plotHeight.value - 10);
+    result.push({
+      key: `agg-${index}`,
+      x: xAt(index),
+      y,
+      count: list.length,
+      op: list[0]
+    });
   }
   return result;
 });
-
 /* ===== 富 tooltip：原币/汇率/折 CNY、当日操作、校准前标注 ===== */
 const hoverIndex = ref<number | null>(null);
 const tooltipPosition = ref({ x: 0, y: 0 });
@@ -697,14 +715,21 @@ const tooltip = computed(() => {
 
 const tooltipStyle = computed(() => {
   const width = root.value?.clientWidth ?? chartWidth.value;
+  const height = root.value?.clientHeight ?? chartHeight.value;
   const estimatedWidth = 300;
+  // 覆盖标题 + 余额 + 最多 5 条操作和提示；只在可视区内定位，避免底部 tooltip 被裁剪。
+  const estimatedHeight = 190;
   let left = tooltipPosition.value.x + 16;
   if (left + estimatedWidth > width - 4) {
     left = Math.max(4, tooltipPosition.value.x - estimatedWidth - 16);
   }
+  let top = tooltipPosition.value.y - 12;
+  if (top > height / 2) {
+    top = Math.min(top, height - estimatedHeight - 8);
+  }
   return {
     left: `${left}px`,
-    top: `${Math.max(4, tooltipPosition.value.y - 12)}px`
+    top: `${Math.max(4, top)}px`
   };
 });
 
@@ -778,16 +803,13 @@ function emitCalibration(row: Record<string, any>): void {
 function handleWheel(event: WheelEvent): void {
   if (!hasAnyData.value) return;
   event.preventDefault();
-  const rect = root.value?.getBoundingClientRect();
-  if (!rect) return;
-  const anchor = clampNumber((event.clientX - rect.left - plotLeft) / plotWidth.value, 0, 1);
+  // 滚轮缩放固定可视窗口右端：放大时左边界右移，缩小时左边界左移。
   const deltaY = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
   const factor = Math.exp(clampNumber(deltaY, -160, 160) * 0.0022);
   const current = zoom.value;
   const currentSpan = current.end - current.start;
   const nextSpan = clampNumber(currentSpan * factor, minZoomSpan.value, 1);
-  const anchorValue = current.start + anchor * currentSpan;
-  setZoom({ start: anchorValue - anchor * nextSpan, end: anchorValue - anchor * nextSpan + nextSpan });
+  setZoom({ start: current.end - nextSpan, end: current.end });
 }
 
 watch(() => props.points, () => {
@@ -1154,5 +1176,4 @@ onBeforeUnmount(() => {
   font-size: 10px;
 }
 </style>
-
 

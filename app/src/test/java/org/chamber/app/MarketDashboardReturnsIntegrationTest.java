@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import org.chamber.app.asset.AssetService;
 import org.chamber.app.asset.dto.AssetCreateRequest;
@@ -202,6 +203,61 @@ class MarketDashboardReturnsIntegrationTest {
     }
 
     @Test
+    void returnsMarksCurrentIntradayBucketProvisionalAndPastEodFinal() {
+        LocalDateTime now = LocalDateTime.now().withNano(0).truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+        LocalDateTime eodDay = now.minusDays(2);
+        LocalDateTime intraday = now;
+        insertValuation(eodDay, "100.00", "1000.00");
+        insertHolding(eodDay, assetId, "100", "10", "1000");
+        insertValuation(intraday, "20.00", "1200.00");
+        insertHolding(intraday, assetId, "100", "10", "1200");
+        jdbc.update("""
+                UPDATE val_valuation_snapshot SET is_eod = 1, cur_eod_date = ?
+                WHERE user_id = ? AND captured_at = ?
+                """, eodDay.toLocalDate(), USER_ID, eodDay);
+
+        var eodResponse = returnsQueryService.summary(eodDay.toLocalDate(), eodDay.toLocalDate(), "DAY", null, 1, 20);
+        var eodItems = (java.util.List<?>) ((java.util.Map<?, ?>) eodResponse.get("buckets")).get("items");
+        var eodBucket = (java.util.Map<?, ?>) eodItems.get(0);
+        assertThat(eodBucket.get("provisional")).isEqualTo(false);
+
+        var intradayResponse = returnsQueryService.summary(intraday.toLocalDate(), intraday.toLocalDate(), "DAY", null, 1, 20);
+        var intradayItems = (java.util.List<?>) ((java.util.Map<?, ?>) intradayResponse.get("buckets")).get("items");
+        var intradayBucket = (java.util.Map<?, ?>) intradayItems.get(0);
+        assertThat(intradayBucket.get("provisional")).isEqualTo(true);
+
+        var attribution = returnsQueryService.attribution(intraday.toLocalDate(), intraday.toLocalDate(), "DAY", null, 20);
+        var attributionBuckets = (java.util.List<?>) attribution.get("buckets");
+        assertThat(((java.util.Map<?, ?>) attributionBuckets.get(0)).get("provisional")).isEqualTo(true);
+    }
+    @Test
+    void returnsAttributionUsesBusinessDateWhenEodSnapshotCrossesNaturalDay() {
+        LocalDate businessDay = LocalDate.now().minusDays(1);
+        LocalDateTime previousCapture = businessDay.minusDays(1).atTime(0, 0);
+        LocalDateTime businessDayCapture = businessDay.plusDays(1).atTime(0, 0);
+        insertValuation(previousCapture, "10.00", "1000.00");
+        insertHolding(previousCapture, assetId, "100", "10", "1000");
+        insertValuation(businessDayCapture, "20.00", "1200.00");
+        insertHolding(businessDayCapture, assetId, "100", "10", "1200");
+        jdbc.update("""
+                UPDATE val_valuation_snapshot
+                SET business_date = ?, is_eod = 1, cur_eod_date = ?
+                WHERE user_id = ? AND captured_at = ?
+                """, businessDay.minusDays(1), businessDay.minusDays(1), USER_ID, previousCapture);
+        jdbc.update("""
+                UPDATE val_valuation_snapshot
+                SET business_date = ?, is_eod = 1, cur_eod_date = ?
+                WHERE user_id = ? AND captured_at = ?
+                """, businessDay, businessDay, USER_ID, businessDayCapture);
+
+        var attribution = returnsQueryService.attribution(businessDay, businessDay, "DAY", null, 20);
+        var buckets = (java.util.List<?>) attribution.get("buckets");
+        assertThat(buckets).hasSize(1);
+        var bucket = (java.util.Map<?, ?>) buckets.get(0);
+        assertThat(bucket.get("periodPnl")).isEqualTo("200.00");
+        assertThat(bucket.get("provisional")).isEqualTo(false);
+    }
+    @Test
     void cumulativeCurveAccumulatesComparablePointsAndKeepsMissingBucketsNull() {
         LocalDateTime current = LocalDateTime.now().withNano(0).truncatedTo(java.time.temporal.ChronoUnit.HOURS);
         jdbc.update("UPDATE ast_asset SET baseline_at = ? WHERE id = ?", current.minusDays(1), assetId);
@@ -341,9 +397,9 @@ class MarketDashboardReturnsIntegrationTest {
         assertThat(priceService.hasStoredPrice("SSE", "600519.SH", "CNY", now)).isTrue();
     }
     @Test
-    void cashCurveReplaysBalanceAndMissingBucketsStayNull() {
+    void cashCurveReplaysBalanceAndBeforeOpenedBucketsStayNull() {
         LocalDateTime end = LocalDateTime.now().withNano(0);
-        jdbc.update("UPDATE ast_cash_account SET opened_at = ? WHERE id = ?", end.minusDays(7), accountId);
+        jdbc.update("UPDATE ast_cash_account SET opened_at = ? WHERE id = ?", end.minusDays(2), accountId);
         jdbc.update("""
                 INSERT INTO ast_cash_flow (user_id, cash_account_id, type, amount, currency, fx_rate,
                     fx_rate_mode, cash_balance_after, origin_batch_id, batch_entry_no, occurred_at)
@@ -351,9 +407,11 @@ class MarketDashboardReturnsIntegrationTest {
                 """, USER_ID, accountId, end.minusHours(2));
         var response = curveQueryService.query("CASH", null, "7D", "1H", null, accountId);
         var points = (java.util.List<?>) response.get("points");
+        var first = (java.util.Map<?, ?>) points.get(0);
         var last = (java.util.Map<?, ?>) points.get(points.size() - 1);
-        assertThat(String.valueOf(last.get("value"))).isEqualTo("20500.000000000000000000");
         assertThat(points).isNotEmpty();
+        assertThat(first.get("value")).isNull();
+        assertThat(String.valueOf(last.get("value"))).isEqualTo("20500.000000000000000000");
     }
 
     private void insertValuation(LocalDateTime capturedAt, String pnl, String cashFlow) {
@@ -375,9 +433,3 @@ class MarketDashboardReturnsIntegrationTest {
                 new BigDecimal(qty).multiply(new BigDecimal(price)), new BigDecimal(mv));
     }
 }
-
-
-
-
-
-

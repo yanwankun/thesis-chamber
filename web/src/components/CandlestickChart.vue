@@ -294,13 +294,11 @@ const plotLeft = computed(() => (hasSecondary.value ? 64 : 18));
 const plotRight = computed(() => chartWidth.value - (hasSecondary.value ? 86 : 78));
 const plotWidth = computed(() => Math.max(1, plotRight.value - plotLeft.value));
 const plotHeight = plotBottom - plotTop;
-const step = computed(() => Math.min(
-  36,
-  plotWidth.value / Math.max(visibleRows.value.length, 12)
-));
+// 可见桶多于 12 根时铺满；不足 12 根时保持最小槽宽并右对齐，确保最新桶贴近右轴。
+const step = computed(() => plotWidth.value / Math.max(visibleRows.value.length, 12));
 const contentLeft = computed(() => {
   const width = step.value * visibleRows.value.length;
-  return plotLeft.value + Math.max(0, (plotWidth.value - width) / 2);
+  return plotLeft.value + Math.max(0, plotWidth.value - width);
 });
 
 const yForPrice = (price: number): number => {
@@ -493,7 +491,7 @@ const operationAggregates = computed(() => {
 
 const plotted = computed<Candle[]>(() => {
   if (!bounds.value) return [];
-  const candleWidth = Math.max(2, Math.min(13, step.value * 0.62));
+  const candleWidth = Math.max(2, Math.min(56, step.value * 0.62));
   return visibleRows.value.flatMap((row, index) => {
     const open = numeric(row, props.openKey);
     const high = numeric(row, props.highKey);
@@ -655,22 +653,13 @@ function resetView(): void {
 function handleWheel(event: WheelEvent): void {
   if (rows.value.length <= MIN_VIEW_BARS) return;
   event.preventDefault();
-  const rect = container.value?.getBoundingClientRect();
-  if (!rect || !visibleRows.value.length) return;
-  const x = (event.clientX - rect.left) * chartWidth.value / rect.width;
-  const anchor = clampNumber(
-    Math.round((x - contentLeft.value) / Math.max(step.value, 1)),
-    0,
-    visibleRows.value.length - 1
-  );
-  const anchorGlobal = startIndex.value + anchor;
+  // K 线滚轮缩放同样固定右端最新桶；放大时只移动起始索引，缩小时向左扩展。
   const deltaY = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
   const factor = Math.exp(clampNumber(deltaY, -160, 160) * 0.0022);
   const nextBars = Math.round(clampNumber(viewBars.value * factor, MIN_VIEW_BARS, Math.max(MAX_VIEW_BARS, rows.value.length)));
   if (nextBars === viewBars.value) return;
-  const ratio = anchor / Math.max(visibleRows.value.length, 1);
   viewBars.value = nextBars;
-  setStart(Math.round(anchorGlobal - ratio * visibleCount.value));
+  setStart(rows.value.length - visibleCount.value);
 }
 
 function clampNumber(value: number, minimum: number, maximum: number): number {

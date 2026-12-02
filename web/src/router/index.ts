@@ -22,6 +22,12 @@ const router = createRouter({
           meta: { title: '总览', roles: ['USER'] }
         },
         {
+          path: 'analysis',
+          name: 'analysis',
+          component: () => import('../views/AnalysisView.vue'),
+          meta: { title: '分析', roles: ['USER'] }
+        },
+        {
           path: 'assets',
           name: 'assets',
           component: () => import('../views/AssetsView.vue'),
@@ -43,7 +49,7 @@ const router = createRouter({
           path: 'returns',
           name: 'returns',
           component: () => import('../views/ReturnsView.vue'),
-          meta: { title: '收益', roles: ['USER'] }
+          meta: { title: '收益明细', roles: ['USER'] }
         },
         {
           path: 'trades',

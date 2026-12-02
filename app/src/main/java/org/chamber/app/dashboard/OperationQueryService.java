@@ -35,7 +35,7 @@ public class OperationQueryService {
 
     @Transactional(readOnly = true)
     public Map<String, Object> query(LocalDate from, LocalDate to, String granularity, Long assetId,
-                                     String bucketMode, String interval, String types) {
+                                     String bucketMode, String interval, String types, Long accountId) {
         LocalDateTime upper = (to == null ? LocalDate.now() : to).plusDays(1).atStartOfDay();
         LocalDateTime lower = (from == null ? LocalDate.now().minusDays(30) : from).atStartOfDay();
         if (lower.isAfter(upper)) throw new BizException(BizCode.PARAM_INVALID, "from 不可晚于 to");
@@ -46,9 +46,9 @@ public class OperationQueryService {
         Set<String> kinds = parseTypes(types, kline);
         List<Map<String, Object>> all = new ArrayList<>();
         boolean includeTrade = kinds.contains("BUY") || kinds.contains("SELL") || kinds.contains("REVERSE");
-        if (includeTrade) for (AstTrade row : trades(assetId, lower, upper)) all.add(tradeItem(row, kline, normalizedGranularity, normalizedInterval));
+        if (includeTrade) for (AstTrade row : trades(assetId, accountId, lower, upper)) all.add(tradeItem(row, kline, normalizedGranularity, normalizedInterval));
         boolean includeFlow = kinds.contains("DEPOSIT") || kinds.contains("WITHDRAW");
-        if (includeFlow && assetId == null) for (AstCashFlow row : flows(lower, upper)) all.add(flowItem(row, kline, normalizedGranularity));
+        if (includeFlow && assetId == null) for (AstCashFlow row : flows(accountId, lower, upper)) all.add(flowItem(row, kline, normalizedGranularity));
         all.sort(Comparator.comparing((Map<String, Object> row) -> (LocalDateTime) row.get("occurredAt")).reversed()
                 .thenComparing(row -> String.valueOf(row.get("entryId")), Comparator.reverseOrder()));
         boolean truncated = all.size() > MAX_ITEMS;
@@ -58,18 +58,21 @@ public class OperationQueryService {
         return response;
     }
 
-    private List<AstTrade> trades(Long assetId, LocalDateTime lower, LocalDateTime upper) {
+    private List<AstTrade> trades(Long assetId, Long accountId, LocalDateTime lower, LocalDateTime upper) {
         QueryWrapper<AstTrade> wrapper = new QueryWrapper<AstTrade>()
                 .ge("traded_at", lower).lt("traded_at", upper)
                 .isNull("voided_at").isNull("reverse_of").orderByDesc("traded_at").orderByDesc("id");
         if (assetId != null) wrapper.eq("asset_id", assetId);
+        if (accountId != null) wrapper.eq("cash_account_id", accountId);
         return tradeMapper.selectList(wrapper);
     }
 
-    private List<AstCashFlow> flows(LocalDateTime lower, LocalDateTime upper) {
-        return cashFlowMapper.selectList(new QueryWrapper<AstCashFlow>()
+    private List<AstCashFlow> flows(Long accountId, LocalDateTime lower, LocalDateTime upper) {
+        QueryWrapper<AstCashFlow> wrapper = new QueryWrapper<AstCashFlow>()
                 .ge("occurred_at", lower).lt("occurred_at", upper)
-                .isNull("voided_at").isNull("reverse_of").orderByDesc("occurred_at").orderByDesc("id"));
+                .isNull("voided_at").isNull("reverse_of").orderByDesc("occurred_at").orderByDesc("id");
+        if (accountId != null) wrapper.eq("cash_account_id", accountId);
+        return cashFlowMapper.selectList(wrapper);
     }
 
     private Map<String, Object> tradeItem(AstTrade row, boolean kline, String granularity, String interval) {
@@ -144,4 +147,3 @@ public class OperationQueryService {
         return value == null ? null : value.setScale(scale, java.math.RoundingMode.HALF_UP).toPlainString();
     }
 }
-

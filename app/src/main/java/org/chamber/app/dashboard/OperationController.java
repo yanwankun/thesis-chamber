@@ -25,8 +25,9 @@ public class OperationController {
                                           @RequestParam(required = false) Long assetId,
                                           @RequestParam(defaultValue = "VALUATION") String bucketMode,
                                           @RequestParam(required = false) String interval,
-                                          @RequestParam(required = false) String types) {
-        return ApiResponse.ok(queryService.query(from, to, granularity, assetId, bucketMode, interval, types),
+                                          @RequestParam(required = false) String types,
+                                          @RequestParam(required = false) Long accountId) {
+        return ApiResponse.ok(queryService.query(from, to, granularity, assetId, bucketMode, interval, types, accountId),
                 traceId());
     }
 

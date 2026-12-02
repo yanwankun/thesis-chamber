@@ -63,7 +63,7 @@
                 <td class="num" :class="pnlClass(item.dailyPnl)">{{ formatMoney(item.dailyPnl) }}</td>
                 <td class="num">{{ formatMoney(item.netCashFlow) }}</td>
                 <td>{{ topContributors(item.topContributors) }}</td>
-                <td>{{ item.hasData === false ? '缺失' : '有数据' }}</td>
+                <td>{{ item.provisional === true ? '进行中' : item.hasData === false ? '缺失' : '已日结' }}</td>
               </template>
             </tr>
           </tbody>
@@ -132,21 +132,35 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import MetricCard from '../components/MetricCard.vue';
 import Pager from '../components/Pager.vue';
 import { assetApi, dashboardApi } from '../api/endpoints';
 import { errorMessage as getErrorMessage, formatBoolean, formatDate, formatDateTime, formatMoney, formatPercent, localDate, localDateDaysAgo, toArray, toRecord } from '../utils/format';
 
+const route = useRoute();
+
+function queryDate(value: unknown, fallback: string): string {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : fallback;
+}
+
+function queryView(value: unknown): 'DAY' | 'HOUR' | 'MONTH' | 'ASSET' {
+  return value === 'HOUR' || value === 'MONTH' || value === 'ASSET' ? value : 'DAY';
+}
+
+const initialFrom = queryDate(route.query.from, localDateDaysAgo(29));
+const initialTo = queryDate(route.query.to, localDate());
+const initialView = queryView(route.query.view);
 const loading = ref(false);
 const errorMessage = ref('');
-const viewMode = ref<'DAY' | 'HOUR' | 'MONTH' | 'ASSET'>('DAY');
+const viewMode = ref<'DAY' | 'HOUR' | 'MONTH' | 'ASSET'>(initialView);
 const summaryResult = ref<Record<string, any>>({});
 const assetResult = ref<Record<string, any>>({});
 const attributionResult = ref<Record<string, any>>({});
 const assetsResult = ref<Record<string, any>>({});
 const filters = reactive({
-  from: localDateDaysAgo(29),
-  to: localDate(),
+  from: initialFrom,
+  to: initialTo,
   assetId: undefined as number | undefined,
   pageNo: 1,
   pageSize: 20
@@ -177,13 +191,14 @@ async function load(): Promise<void> {
     if (viewMode.value === 'ASSET') {
       const [assetData, attributionData, summaryData] = await Promise.all([
         dashboardApi.assetSummary({ ...query, sort: 'absPnl_desc' }),
-        dashboardApi.returnsSummary({ ...query, granularity: 'DAY' }),
+        dashboardApi.returnsSummary({ ...query, granularity: 'DAY', order: 'DESC' }),
         dashboardApi.attribution({
           from: filters.from,
           to: filters.to,
           granularity: 'DAY',
           assetId: filters.assetId,
-          topN: 50
+          topN: 50,
+          order: 'DESC'
         })
       ]);
       assetResult.value = assetData;
@@ -191,13 +206,14 @@ async function load(): Promise<void> {
       summaryResult.value = summaryData;
     } else {
       const [summaryData, attributionData] = await Promise.all([
-        dashboardApi.returnsSummary({ ...query, granularity: viewMode.value }),
+        dashboardApi.returnsSummary({ ...query, granularity: viewMode.value, order: 'DESC' }),
         dashboardApi.attribution({
           from: filters.from,
           to: filters.to,
           granularity: viewMode.value === 'HOUR' ? 'DAY' : viewMode.value,
           assetId: filters.assetId,
-          topN: 50
+          topN: 50,
+          order: 'DESC'
         })
       ]);
       summaryResult.value = summaryData;
@@ -236,6 +252,12 @@ watch(viewMode, () => {
   filters.pageNo = 1;
 });
 
+watch(() => [route.query.from, route.query.to, route.query.view], () => {
+  filters.from = queryDate(route.query.from, filters.from);
+  filters.to = queryDate(route.query.to, filters.to);
+  viewMode.value = queryView(route.query.view);
+  resetAndLoad();
+});
 onMounted(async () => {
   try {
     assetsResult.value = await assetApi.list({ status: 'ALL', holding: 'ALL', pageNo: 1, pageSize: 200 });

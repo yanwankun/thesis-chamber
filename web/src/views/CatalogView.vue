@@ -47,17 +47,17 @@
         <span class="filter-label">资产类型</span>
         <div class="type-tabs" role="group" aria-label="按资产类型筛选">
           <button
-            type="button"
-            :aria-pressed="filters.type === ''"
-            @click="setType('')"
-          >全部</button>
-          <button
-            v-for="item in types"
+            v-for="item in visibleTypes"
             :key="String(item.code)"
             type="button"
             :aria-pressed="filters.type === String(item.code)"
             @click="setType(String(item.code))"
           >{{ String(item.name ?? item.code) }}</button>
+          <button
+            type="button"
+            :aria-pressed="filters.type === ''"
+            @click="setType('')"
+          >全部</button>
         </div>
       </div>
 
@@ -95,7 +95,7 @@
       <header class="panel-head">
         <div>
           <h2>标的清单</h2>
-          <p>共 {{ Number(result.total ?? 0) }} 条 / 全部 {{ counts.total }} 条 · 已录入在前，候选标的在后</p>
+          <p>共 {{ Number(result.total ?? 0) }} 条 / 全部 {{ counts.total }} 条 · 默认已录入在前，可长按拖动调整当前页顺序</p>
         </div>
         <el-button @click="openManual">新增标的</el-button>
       </header>
@@ -103,7 +103,7 @@
       <div v-if="loading" class="loading-box" v-loading="true"></div>
 
       <template v-else>
-        <div class="table-scroll instrument-table">
+        <div ref="tableListEl" class="table-scroll instrument-table" :class="{ dragging }">
           <table class="data">
             <thead>
               <tr>
@@ -112,14 +112,22 @@
                 <th>计价币种</th>
                 <th>单位</th>
                 <th>行情源</th>
+                <th class="align-right">最新价</th>
                 <th>准入状态</th>
                 <th>采集状态</th>
                 <th class="align-right">当前持仓</th>
                 <th class="align-right action-cell">操作</th>
               </tr>
             </thead>
-            <tbody>
-              <tr v-for="item in items" :key="catalogKey(item)">
+            <TransitionGroup tag="tbody" name="catalog-move">
+              <tr
+                v-for="(item, index) in displayItems"
+                :key="catalogKey(item)"
+                data-catalog-row
+                :class="rowClass(index)"
+                @pointerdown="onRowPointerDown($event, index, 'table')"
+                @contextmenu.prevent
+              >
                 <td class="code-cell num">{{ item.symbol }}</td>
                 <td>
                   <div class="asset-cell">
@@ -135,6 +143,19 @@
                 <td>
                   <div class="cell-title">{{ item.provider ?? '—' }}</div>
                   <div class="cell-sub">{{ marketName(item) }}</div>
+                </td>
+                <td class="align-right nowrap" :title="priceTitle(item)">
+                  <span
+                    v-if="item.lastPrice != null"
+                    class="num"
+                    :class="item.sessionOpen ? 'price-open' : 'price-closed'"
+                  >{{ formatMoney(item.lastPrice, item.currency) }}</span>
+                  <span
+                    v-if="item.lastPrice != null"
+                    class="session-tag"
+                    :class="priceClass(item)"
+                  >{{ sessionText(item) }}</span>
+                  <span v-else class="muted">—</span>
                 </td>
                 <td>
                   <span class="status-stamp" :class="stateClass(item.state)">{{ stateText(item.state) }}</span>
@@ -158,6 +179,7 @@
                 </td>
                 <td class="align-right action-cell">
                   <div class="row-actions">
+                    <el-button size="small" @click="openFavorite(item)">收藏</el-button>
                     <template v-if="item.state === 'IN_USE'">
                       <el-button size="small" @click="goMarket(item)">K线</el-button>
                       <el-button size="small" @click="openDetail(item)">详情</el-button>
@@ -173,17 +195,30 @@
                   </div>
                 </td>
               </tr>
-              <tr v-if="!items.length">
-                <td colspan="9" class="empty">
+              <tr v-if="!items.length" key="empty">
+                <td colspan="10" class="empty">
                   没有匹配的标的。清空搜索或放宽类型 / 状态筛选。
                 </td>
               </tr>
-            </tbody>
+            </TransitionGroup>
           </table>
         </div>
 
-        <div class="instrument-cards">
-          <article v-for="item in items" :key="catalogKey(item)" class="instrument-card">
+        <div
+          ref="cardListEl"
+          class="instrument-cards"
+          :class="{ dragging }"
+        >
+          <TransitionGroup name="catalog-move">
+            <article
+              v-for="(item, index) in displayItems"
+              :key="catalogKey(item)"
+              class="instrument-card"
+              data-catalog-row
+              :class="rowClass(index)"
+              @pointerdown="onRowPointerDown($event, index, 'cards')"
+              @contextmenu.prevent
+            >
             <div class="card-main">
               <span class="asset-badge" :class="badgeClass(item)">{{ badgeText(item) }}</span>
               <div class="asset-copy">
@@ -196,11 +231,24 @@
               {{ item.displayType ?? item.assetType ?? '—' }} · {{ marketName(item) }} ·
               {{ item.currency ?? '—' }} · {{ item.unit ?? '—' }}
             </div>
-            <div class="card-source">
-              {{ item.provider ?? '—' }} ·
+            <div class="card-source" :title="priceTitle(item)">
+              {{ item.provider ?? '—' }} · 最新价
+              <span
+                v-if="item.lastPrice != null"
+                class="num"
+                :class="item.sessionOpen ? 'price-open' : 'price-closed'"
+              >{{ formatMoney(item.lastPrice, item.currency) }}</span>
+              <span
+                v-if="item.lastPrice != null"
+                class="session-tag"
+                :class="priceClass(item)"
+              >{{ sessionText(item) }}</span>
+              <span v-else>—</span>
+              ·
               {{ hasPosition(item) ? '当前持仓 ' + formatPosition(item.quantity) + ' ' + (item.unit ?? '') : '尚未录入' }}
             </div>
             <div class="card-actions">
+              <el-button size="small" @click="openFavorite(item)">收藏</el-button>
               <template v-if="item.state === 'IN_USE'">
                 <el-button size="small" @click="goMarket(item)">K线</el-button>
                 <el-button size="small" @click="openDetail(item)">详情</el-button>
@@ -214,7 +262,8 @@
               >录入</el-button>
               <el-button v-else size="small" @click="openPreviewHelp(item)">查看说明</el-button>
             </div>
-          </article>
+            </article>
+          </TransitionGroup>
           <div v-if="!items.length" class="empty">
             没有匹配的标的。清空搜索或放宽类型 / 状态筛选。
           </div>
@@ -224,12 +273,14 @@
           :total="Number(result.total ?? 0)"
           :page-no="filters.pageNo"
           :page-size="filters.pageSize"
+          :page-sizes="[10, 20, 50, 100]"
           @change="changePage"
+          @size-change="changePageSize"
         />
       </template>
 
       <footer class="panel-foot">
-        「准入状态」= 已录入（持仓页有数量与快照，可看行情）/ 可添加（规则允许但未录入，生产提示「先录入，再查看行情」）/ 演示扩展（V1 类型枚举未覆盖，提示「V1 暂未支持」，模拟 K 线仅在本离线原型）。「采集状态」只对已录入标的生效：正常=取价并算收益；暂时关闭=停止取新价、收益冻结、仍按最后有效价计入估值；停用=停止取价与收益并从估值范围移出，三档都不删历史数据。列表不含价格与涨跌，避免被当成行情接口使用。
+        「准入状态」= 已录入（持仓页有数量与快照，可看行情）/ 可添加（规则允许但未录入，生产提示「先录入，再查看行情」）/ 演示扩展（V1 类型枚举未覆盖，提示「V1 暂未支持」，模拟 K 线仅在本离线原型）。「采集状态」只对已录入标的生效：正常=取价并算收益；暂时关闭=停止取新价、收益冻结、仍按最后有效价计入估值；停用=停止取价与收益并从估值范围移出，三档都不删历史数据。列表展示最近有效价，但不含涨跌，避免被当成行情接口使用。
       </footer>
     </section>
 
@@ -366,15 +417,46 @@
         <el-button type="primary" @click="helpVisible = false">知道了</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog
+      v-model="favoriteDialog.visible"
+      title="加入收藏"
+      width="380px"
+      @closed="favoriteDialog.item = null"
+    >
+      <p v-if="favoriteDialog.item" class="favorite-target">
+        {{ favoriteItemLabel(favoriteDialog.item) }}
+      </p>
+      <el-select
+        v-model="favoriteDialog.groupId"
+        placeholder="选择收藏分组"
+        class="favorite-group-select"
+        filterable
+      >
+        <el-option
+          v-for="group in favoriteGroups"
+          :key="String(group.id)"
+          :label="group.name"
+          :value="Number(group.id)"
+        />
+      </el-select>
+      <template #footer>
+        <el-button @click="favoriteDialog.visible = false">取消</el-button>
+        <el-button type="primary" :loading="favoriteDialog.submitting" @click="confirmFavorite">加入</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import type { ComponentPublicInstance } from 'vue';
 import { useRouter } from 'vue-router';
+import { authState } from '../stores/auth';
+import { ElMessage } from 'element-plus';
 import AssetDialog from '../components/AssetDialog.vue';
 import Pager from '../components/Pager.vue';
-import { assetApi, ledgerApi } from '../api/endpoints';
+import { assetApi, ledgerApi, personalApi } from '../api/endpoints';
 import {
   errorMessage as getErrorMessage,
   formatBoolean,
@@ -401,6 +483,10 @@ interface CatalogItem {
   quantity?: string | number | null;
   feedStatus?: string | null;
   priceScale?: number | null;
+  lastPrice?: string | null;
+  priceAt?: string | null;
+  priceStale?: boolean | null;
+  sessionOpen?: boolean | null;
   catalogMiss?: boolean;
   note?: string | null;
 }
@@ -440,6 +526,18 @@ const filters = reactive({
   pageNo: 1,
   pageSize: 10
 });
+const favoriteGroupsResult = ref<Record<string, any>>({});
+const favoriteDialog = reactive<{
+  visible: boolean;
+  submitting: boolean;
+  groupId: number | null;
+  item: CatalogItem | null;
+}>({
+  visible: false,
+  submitting: false,
+  groupId: null,
+  item: null
+});
 const detail = ref<AssetDetail | null>(null);
 const recentEntriesResult = ref<Record<string, unknown>>({});
 let detailRequestId = 0;
@@ -456,9 +554,45 @@ const detailDialog = reactive<{
 });
 let searchTimer: number | undefined;
 
+/** 长按拖动只调整当前浏览器中的展示顺序；服务端仍负责筛选和分页。 */
+const CATALOG_ORDER_VERSION = 1;
+const DRAG_HOLD_MS = 300;
+const DRAG_MOVE_TOLERANCE = 6;
+type DragSource = 'table' | 'cards';
+const dragging = ref(false);
+const dragIndex = ref(-1);
+const dragOverIndex = ref(-1);
+const dragOverSide = ref<'up' | 'down' | null>(null);
+const dragItems = ref<CatalogItem[]>([]);
+const orderRanks = ref<Map<string, number>>(new Map());
+const tableListEl = ref<ComponentPublicInstance | HTMLElement | null>(null);
+const cardListEl = ref<ComponentPublicInstance | HTMLElement | null>(null);
+let holdTimer: number | null = null;
+let pressStart: { x: number; y: number } | null = null;
+let pressIndex = -1;
+let pressSource: DragSource = 'table';
+
 const items = computed(() => toArray<CatalogItem>(result.value.items));
+const orderedItems = computed(() => {
+  const ranks = orderRanks.value;
+  if (!ranks.size) return items.value;
+  return items.value.map((item, index) => ({ item, index }))
+    .sort((left, right) => {
+      const leftRank = ranks.get(catalogKey(left.item));
+      const rightRank = ranks.get(catalogKey(right.item));
+      if (leftRank !== undefined && rightRank !== undefined) return leftRank - rightRank;
+      if (leftRank !== undefined) return -1;
+      if (rightRank !== undefined) return 1;
+      return left.index - right.index;
+    })
+    .map(entry => entry.item);
+});
+const displayItems = computed(() => (dragging.value ? dragItems.value : orderedItems.value));
+const favoriteGroups = computed(() => toArray<Record<string, any>>(favoriteGroupsResult.value.items));
 const recentEntries = computed(() => toArray<Record<string, unknown>>(recentEntriesResult.value.items));
 const types = computed(() => toArray<Record<string, any>>(result.value.types));
+// 资产目录只维护可估值标的；现金账户在「现金」页维护。
+const visibleTypes = computed(() => types.value.filter((type) => String(type.code) !== 'CASH'));
 const counts = computed(() => {
   const raw = toRecord(result.value.counts);
   return {
@@ -469,8 +603,8 @@ const counts = computed(() => {
   };
 });
 
-const typeCount = computed(() => types.value.length);
-const marketCount = computed(() => types.value.reduce((total, type) => {
+const typeCount = computed(() => visibleTypes.value.length);
+const marketCount = computed(() => visibleTypes.value.reduce((total, type) => {
   return total + toArray<Record<string, any>>(type.markets).length;
 }, 0));
 const usedCount = computed(() => counts.value.inUse + counts.value.preview);
@@ -478,7 +612,7 @@ const availableCount = computed(() => counts.value.available);
 const previewCount = computed(() => counts.value.preview);
 const providerCount = computed(() => {
   const providers = new Set<string>();
-  for (const type of types.value) {
+  for (const type of visibleTypes.value) {
     for (const market of toArray<Record<string, any>>(type.markets)) {
       if (market.provider) providers.add(String(market.provider));
     }
@@ -528,8 +662,178 @@ function changePage(page: number): void {
   void load();
 }
 
+function changePageSize(size: number): void {
+  filters.pageSize = size;
+  filters.pageNo = 1;
+  void load();
+}
+
 function catalogKey(item: CatalogItem): string {
   return String(item.marketCode ?? '') + '/' + String(item.symbol ?? '') + '/' + String(item.assetId ?? 'candidate');
+}
+
+function catalogStorageKey(): string {
+  const userId = authState.user?.id;
+  return 'chamber.catalog.order.' + (typeof userId === 'number' && Number.isFinite(userId) ? String(userId) : 'anonymous');
+}
+
+/** 顺序保存在本浏览器；接口结果更新后，未知 key 会自然回退到服务端顺序。 */
+function restoreCatalogOrder(): void {
+  try {
+    const raw = window.localStorage.getItem(catalogStorageKey());
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as { version?: unknown; keys?: unknown };
+    if (parsed.version !== CATALOG_ORDER_VERSION || !Array.isArray(parsed.keys)) return;
+    const keys = parsed.keys.filter((key): key is string => typeof key === 'string');
+    orderRanks.value = new Map(keys.map((key, index) => [key, index]));
+  } catch {
+    // 损坏的本地偏好不应阻断目录加载。
+  }
+}
+
+function persistCatalogOrder(rows: CatalogItem[]): void {
+  const keys = rows.map(catalogKey);
+  orderRanks.value = new Map(keys.map((key, index) => [key, index]));
+  try {
+    window.localStorage.setItem(catalogStorageKey(), JSON.stringify({
+      version: CATALOG_ORDER_VERSION,
+      keys
+    }));
+  } catch {
+    // 隐私模式或容量不足时只保留本次会话顺序。
+  }
+}
+
+function listRoot(source: DragSource): HTMLElement | null {
+  const value = source === 'table' ? tableListEl.value : cardListEl.value;
+  if (!value) return null;
+  return ((value as ComponentPublicInstance).$el as HTMLElement | undefined) ?? (value as HTMLElement);
+}
+
+function rowSelector(source: DragSource): string {
+  return source === 'table' ? 'tr[data-catalog-row]' : 'article[data-catalog-row]';
+}
+
+function onRowPointerDown(event: PointerEvent, index: number, source: DragSource): void {
+  if (event.pointerType === 'mouse' && event.button !== 0) return;
+  const target = event.target as HTMLElement | null;
+  if (target?.closest('button, a, input, select, textarea, .el-dropdown')) return;
+  if (loading.value || displayItems.value.length <= 1) return;
+  pressStart = { x: event.clientX, y: event.clientY };
+  pressIndex = index;
+  pressSource = source;
+  holdTimer = window.setTimeout(beginDrag, DRAG_HOLD_MS);
+  window.addEventListener('pointermove', onWindowPointerMove);
+  window.addEventListener('pointerup', onWindowPointerUp);
+  window.addEventListener('pointercancel', onWindowPointerUp);
+}
+
+/** 长按前的位移视为滚动/误触，取消拖动意图，保留原生滚动和按钮行为。 */
+function onWindowPointerMove(event: PointerEvent): void {
+  if (holdTimer == null || !pressStart) return;
+  if (Math.hypot(event.clientX - pressStart.x, event.clientY - pressStart.y) > DRAG_MOVE_TOLERANCE) {
+    cancelPress();
+  }
+}
+
+function onWindowPointerUp(): void {
+  if (dragging.value) endDrag();
+  else cancelPress();
+}
+
+function cancelPress(): void {
+  if (holdTimer != null) {
+    window.clearTimeout(holdTimer);
+    holdTimer = null;
+  }
+  pressStart = null;
+  pressIndex = -1;
+  detachPressListeners();
+}
+
+function detachPressListeners(): void {
+  window.removeEventListener('pointermove', onWindowPointerMove);
+  window.removeEventListener('pointerup', onWindowPointerUp);
+  window.removeEventListener('pointercancel', onWindowPointerUp);
+}
+
+function beginDrag(): void {
+  holdTimer = null;
+  if (pressIndex < 0) return;
+  dragging.value = true;
+  dragIndex.value = pressIndex;
+  dragOverIndex.value = -1;
+  dragOverSide.value = null;
+  dragItems.value = orderedItems.value.map(item => ({ ...item }));
+  window.addEventListener('pointermove', onDragMove);
+  window.addEventListener('touchmove', preventTouchMove, { passive: false });
+}
+
+function preventTouchMove(event: TouchEvent): void {
+  if (dragging.value) event.preventDefault();
+}
+
+function onDragMove(event: PointerEvent): void {
+  const root = listRoot(pressSource);
+  if (!dragging.value || !root) return;
+  const rows = Array.from(root.querySelectorAll(rowSelector(pressSource))) as HTMLElement[];
+  const from = dragIndex.value;
+  if (from < 0 || from >= rows.length) return;
+
+  const over = rows.findIndex(row => {
+    const rect = row.getBoundingClientRect();
+    return event.clientY >= rect.top && event.clientY <= rect.bottom;
+  });
+  if (over < 0 || over === from) {
+    dragOverIndex.value = -1;
+    dragOverSide.value = null;
+    return;
+  }
+
+  // 悬停行先被“压扁”，跨过中线后才真正换位；这样有让位感，而不是瞬时跳变。
+  dragOverIndex.value = over;
+  dragOverSide.value = over > from ? 'down' : 'up';
+
+  const overRect = rows[over].getBoundingClientRect();
+  const crossedMid = over > from
+    ? event.clientY > overRect.top + overRect.height / 2
+    : event.clientY < overRect.top + overRect.height / 2;
+  if (!crossedMid) return;
+
+  const rowsCopy = [...dragItems.value];
+  const [moved] = rowsCopy.splice(from, 1);
+  rowsCopy.splice(over, 0, moved);
+  dragItems.value = rowsCopy;
+  dragIndex.value = over;
+  dragOverIndex.value = -1;
+  dragOverSide.value = null;
+}
+
+function rowClass(index: number): Record<string, boolean> {
+  const isDragging = dragging.value && dragIndex.value === index;
+  const isSqueezed = dragging.value && !isDragging && dragOverIndex.value === index;
+  return {
+    dragging: isDragging,
+    squeeze: isSqueezed,
+    'squeeze-up': isSqueezed && dragOverSide.value === 'up',
+    'squeeze-down': isSqueezed && dragOverSide.value === 'down'
+  };
+}
+
+function endDrag(): void {
+  window.removeEventListener('pointermove', onDragMove);
+  window.removeEventListener('touchmove', preventTouchMove);
+  detachPressListeners();
+  const wasDragging = dragging.value;
+  const rows = [...dragItems.value];
+  dragging.value = false;
+  dragIndex.value = -1;
+  dragOverIndex.value = -1;
+  dragOverSide.value = null;
+  dragItems.value = [];
+  pressStart = null;
+  pressIndex = -1;
+  if (wasDragging && rows.length) persistCatalogOrder(rows);
 }
 
 function stateText(value: unknown): string {
@@ -592,6 +896,21 @@ function marketName(item: CatalogItem): string {
 
 function hasPosition(item: CatalogItem): boolean {
   return item.quantity !== null && item.quantity !== undefined && item.quantity !== '';
+}
+
+function priceTitle(item: CatalogItem): string {
+  if (item.lastPrice == null) return '无最新价';
+  const at = item.priceAt ? formatDateTime(item.priceAt) : '未知时间';
+  const session = item.sessionOpen === true ? '交易中' : '非交易时间';
+  return `最新价时间 ${at}；${session}`;
+}
+
+function priceClass(item: CatalogItem): string {
+  return item.sessionOpen === true ? 'price-open' : 'price-closed';
+}
+
+function sessionText(item: CatalogItem): string {
+  return item.sessionOpen === true ? '交易中' : '休市';
 }
 
 function formatPosition(value: unknown): string {
@@ -676,6 +995,75 @@ function closeDetail(): void {
   recentEntriesResult.value = {};
 }
 
+async function loadFavoriteGroups(): Promise<void> {
+  favoriteGroupsResult.value = await personalApi.favorites();
+}
+
+function favoriteItemLabel(item: CatalogItem): string {
+  return [item.symbol, item.name].filter(Boolean).join(' · ');
+}
+
+async function addFavorite(group: Record<string, any>, item: CatalogItem): Promise<void> {
+  const marketCode = String(item.marketCode ?? '').trim();
+  const symbol = String(item.symbol ?? '').trim();
+  if (!marketCode || !symbol) {
+    ElMessage.warning('该标的缺少收藏所需的市场或代码');
+    return;
+  }
+  try {
+    const result = toRecord(await personalApi.addFavoriteItems(Number(group.id), {
+      items: [{ marketCode, symbol }]
+    }));
+    const added = Number(result.added ?? 0);
+    const skipped = Number(result.skipped ?? 0);
+    if (added > 0) ElMessage.success(`已加入「${group.name}」`);
+    else if (skipped > 0) ElMessage.info(`已在「${group.name}」中`);
+    else ElMessage.info('未添加，请稍后重试');
+  } catch (error) {
+    ElMessage.error(getErrorMessage(error, '加入收藏失败'));
+  }
+}
+
+async function openFavorite(item: CatalogItem): Promise<void> {
+  if (!String(item.marketCode ?? '').trim() || !String(item.symbol ?? '').trim()) {
+    ElMessage.warning('该标的缺少收藏所需的市场或代码');
+    return;
+  }
+  try {
+    await loadFavoriteGroups();
+  } catch (error) {
+    ElMessage.error(getErrorMessage(error, '收藏分组加载失败'));
+    return;
+  }
+  if (!favoriteGroups.value.length) {
+    ElMessage.warning('请先在「我的收藏」创建分组');
+    return;
+  }
+  if (favoriteGroups.value.length === 1) {
+    await addFavorite(favoriteGroups.value[0], item);
+    return;
+  }
+  favoriteDialog.item = item;
+  favoriteDialog.groupId = Number(favoriteGroups.value[0].id);
+  favoriteDialog.visible = true;
+}
+
+async function confirmFavorite(): Promise<void> {
+  const group = favoriteGroups.value.find(row => Number(row.id) === Number(favoriteDialog.groupId));
+  if (!favoriteDialog.item || !group) {
+    ElMessage.warning('请选择收藏分组');
+    return;
+  }
+  favoriteDialog.submitting = true;
+  try {
+    await addFavorite(group, favoriteDialog.item);
+    favoriteDialog.visible = false;
+    favoriteDialog.item = null;
+  } finally {
+    favoriteDialog.submitting = false;
+  }
+}
+
 async function goMarket(item: CatalogItem): Promise<void> {
   const assetId = Number(item.assetId);
   if (!Number.isFinite(assetId) || assetId <= 0) return;
@@ -687,11 +1075,15 @@ function openPreviewHelp(_item: CatalogItem): void {
 }
 
 onMounted(() => {
+  restoreCatalogOrder();
   void load();
+  void loadFavoriteGroups();
 });
 
 onBeforeUnmount(() => {
   if (searchTimer !== undefined) window.clearTimeout(searchTimer);
+  cancelPress();
+  endDrag();
 });
 </script>
 
@@ -754,7 +1146,8 @@ onBeforeUnmount(() => {
 }
 
 .catalog-page {
-  max-width: none;
+  /* 宽屏限制表格宽度，避免列间距被均摊过大；内容保持靠左。 */
+  max-width: 1360px;
   padding: 18px 22px 64px;
 }
 
@@ -827,12 +1220,12 @@ onBeforeUnmount(() => {
 }
 
 .search-field {
-  flex: 1 1 300px;
-  max-width: 430px;
+  flex: 0 1 300px;
+  max-width: 300px;
 }
 
 .type-field {
-  flex: 1 1 480px;
+  flex: 0 0 auto;
 }
 
 .select-field {
@@ -910,8 +1303,42 @@ onBeforeUnmount(() => {
 }
 
 .instrument-table table {
-  min-width: 1040px;
+  min-width: 1140px;
 }
+
+.price-open {
+  color: #167f48;
+}
+
+.price-closed {
+  color: #b45309;
+}
+
+.session-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 10px;
+  line-height: 16px;
+  vertical-align: middle;
+}
+
+.session-tag.price-open {
+  border-color: #a7dfc4;
+  background: #eaf7f1;
+  color: #167f48;
+}
+
+.session-tag.price-closed {
+  border-color: #ecd3ab;
+  background: #fdf4e6;
+  color: #b45309;
+}
+
+
 
 .instrument-table th {
   padding: 8px 12px;
@@ -926,6 +1353,75 @@ onBeforeUnmount(() => {
 
 .instrument-table tbody tr:hover {
   background: #f4f5ee;
+}
+
+.instrument-table tbody tr[data-catalog-row],
+.instrument-card {
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: pan-y;
+  will-change: transform, scale;
+  transition:
+    scale 180ms cubic-bezier(0.25, 0.8, 0.35, 1),
+    opacity 180ms cubic-bezier(0.25, 0.8, 0.35, 1),
+    box-shadow 180ms cubic-bezier(0.25, 0.8, 0.35, 1),
+    background-color 160ms ease;
+}
+
+.instrument-table.dragging,
+.instrument-cards.dragging {
+  cursor: grabbing;
+}
+
+/* 拖动中：非拖动行整体轻微压扁，形成“让位”的挤压感。 */
+.instrument-table.dragging tr[data-catalog-row]:not(.dragging),
+.instrument-cards.dragging .instrument-card:not(.dragging) {
+  opacity: 0.68;
+  scale: 0.985 0.94;
+}
+
+/* 悬停目标行进一步压缩，方向取决于拖动来源。 */
+.instrument-table.dragging tr.squeeze-up,
+.instrument-cards.dragging .instrument-card.squeeze-up {
+  scale: 0.99 0.82;
+  transform-origin: top center;
+}
+
+.instrument-table.dragging tr.squeeze-down,
+.instrument-cards.dragging .instrument-card.squeeze-down {
+  scale: 0.99 0.82;
+  transform-origin: bottom center;
+}
+
+.instrument-table.dragging tr[data-catalog-row]:hover,
+.instrument-cards.dragging .instrument-card:hover {
+  background: transparent;
+}
+
+.instrument-table tr.dragging {
+  position: relative;
+  z-index: 2;
+  cursor: grabbing;
+  background: var(--sheet);
+  scale: 1.02;
+  box-shadow: 0 16px 34px rgba(31, 45, 61, 0.2), 0 3px 8px rgba(31, 45, 61, 0.12);
+}
+
+.instrument-card.dragging {
+  position: relative;
+  z-index: 2;
+  cursor: grabbing;
+  background: var(--sheet);
+  scale: 1.02;
+  box-shadow: 0 16px 34px rgba(31, 45, 61, 0.2), 0 3px 8px rgba(31, 45, 61, 0.12);
+}
+
+.catalog-move-move {
+  transition:
+    transform 260ms cubic-bezier(0.22, 0.8, 0.28, 1),
+    scale 180ms cubic-bezier(0.25, 0.8, 0.35, 1),
+    opacity 180ms cubic-bezier(0.25, 0.8, 0.35, 1);
 }
 
 .code-cell {
@@ -1042,7 +1538,7 @@ onBeforeUnmount(() => {
 }
 
 .action-cell {
-  min-width: 190px;
+  min-width: 220px;
 }
 
 .row-actions {
@@ -1055,6 +1551,16 @@ onBeforeUnmount(() => {
 .row-actions :deep(.el-button + .el-button),
 .card-actions :deep(.el-button + .el-button) {
   margin-left: 0;
+}
+
+.favorite-target {
+  margin: 0 0 12px;
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.favorite-group-select {
+  width: 100%;
 }
 
 .unit-text {
@@ -1140,6 +1646,16 @@ onBeforeUnmount(() => {
 .instrument-panel :deep(.pager) {
   margin-top: 0;
   padding: 10px 18px;
+}
+
+.instrument-panel :deep(.pager .el-select__wrapper) {
+  min-height: 26px;
+  border-radius: 3px;
+  font-size: 12px;
+}
+
+.instrument-panel :deep(.pager .el-select__selected-item) {
+  font-size: 12px;
 }
 
 @media (max-width: 1120px) {
@@ -1282,16 +1798,6 @@ onBeforeUnmount(() => {
   }
 }
 </style>
-
-
-
-
-
-
-
-
-
-
 
 
 

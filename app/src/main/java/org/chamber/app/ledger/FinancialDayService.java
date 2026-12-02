@@ -25,8 +25,13 @@ public class FinancialDayService {
     }
 
     public record FinancialBoundary(LocalDateTime capturedAt, LocalDate businessDate,
-                                    TradingSessionRegistry.Source source, String timezone) {}
+                                    TradingSessionRegistry.Source source, String timezone) {
 
+        /** capturedAt 是市场时区的本地时间；跨市场/与库内时间比较必须换算为绝对时刻。 */
+        public java.time.Instant instant() {
+            return capturedAt.atZone(java.time.ZoneId.of(timezone)).toInstant();
+        }
+    }
     public Optional<FinancialBoundary> settlementAtOrAfter(String marketCode, String classCode, LocalDateTime at) {
         TradingSessionRegistry.ResolvedSession session = sessionRegistry.resolve(marketCode, classCode,
                 at.toInstant(ZoneId.systemDefault().getRules().getOffset(at)));
@@ -37,6 +42,18 @@ public class FinancialDayService {
                 wanted.toLocalDate().plusDays(2));
         return candidates.stream()
                 .filter(item -> !item.capturedAt().isBefore(at))
+                .min(Comparator.comparing(FinancialBoundary::capturedAt));
+    }
+
+    /** 指定业务日的结算边界（当日最后时段收盘）；每市场每业务日恰有一个。 */
+    public Optional<FinancialBoundary> settlementForBusinessDate(String marketCode, String classCode,
+                                                                 LocalDate businessDate) {
+        TradingSessionRegistry.ResolvedSession session = sessionRegistry.resolve(marketCode, classCode,
+                businessDate.atStartOfDay(ZoneId.systemDefault()).toInstant());
+        ZoneId zone = ZoneId.of(session.timezone());
+        TradingSessionRegistry.SessionConfig config = session.config();
+        return boundariesForWindow(config, zone, businessDate.minusDays(2), businessDate.plusDays(2)).stream()
+                .filter(item -> item.businessDate().equals(businessDate))
                 .min(Comparator.comparing(FinancialBoundary::capturedAt));
     }
 

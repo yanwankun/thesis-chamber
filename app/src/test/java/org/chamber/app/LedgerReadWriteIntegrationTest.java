@@ -46,6 +46,8 @@ class LedgerReadWriteIntegrationTest {
     private static final long HK_ASSET_ID = 987_655_202L;
     private static final long CRYPTO_ASSET_ID = 987_655_203L;
     private static final long WATCH_ASSET_ID = 987_655_204L;
+    private static final long OTHER_TENANT_ACCOUNT_ID = 987_655_103L;
+    private static final long OTHER_TENANT_ASSET_ID = 987_655_205L;
 
     @Autowired private CashAccountService cashAccountService;
     @Autowired private AssetQueryService assetQueryService;
@@ -104,8 +106,8 @@ class LedgerReadWriteIntegrationTest {
         jdbc.update("DELETE FROM ast_trade WHERE user_id IN (?, ?)", USER_ID, OTHER_USER_ID);
         jdbc.update("DELETE FROM ast_cash_flow WHERE user_id IN (?, ?)", USER_ID, OTHER_USER_ID);
         jdbc.update("DELETE FROM ast_cash_account WHERE user_id IN (?, ?)", USER_ID, OTHER_USER_ID);
-        jdbc.update("DELETE FROM ast_asset WHERE id IN (?, ?, ?, ?)",
-                ASSET_ID, HK_ASSET_ID, CRYPTO_ASSET_ID, WATCH_ASSET_ID);
+        jdbc.update("DELETE FROM ast_asset WHERE id IN (?, ?, ?, ?, ?)",
+                ASSET_ID, HK_ASSET_ID, CRYPTO_ASSET_ID, WATCH_ASSET_ID, OTHER_TENANT_ASSET_ID);
         jdbc.update("DELETE FROM sys_user WHERE id IN (?, ?)", USER_ID, OTHER_USER_ID);
         jdbc.update("DELETE FROM mkt_price_snapshot WHERE market_code = 'SSE' AND symbol = '600519.SH'");
         jdbc.update("DELETE FROM mkt_kline WHERE market_code = 'SSE' AND symbol = '600519.SH' "
@@ -188,6 +190,59 @@ class LedgerReadWriteIntegrationTest {
                 (base_ccy, quote_ccy, rate_date, rate, is_carried, source, fetched_at)
                 VALUES ('HKD', 'CNY', ?, 0.85, 0, 'TEST', CURRENT_TIMESTAMP)
                 """, LocalDate.parse(rateDate));
+    }
+
+    // ===== 061/062：统一流水只读当前租户 =====
+
+    @Test
+    void ledgerQueryRejectsOtherTenantsSubjects() {
+        jdbc.update("""
+            INSERT INTO ast_cash_account
+            (id, user_id, currency, account_name, balance, opening_balance, opened_at, adjustment, status)
+            VALUES (?, ?, 'CNY', '其他租户账户', 0, 0, '2026-11-20T09:00:00', 0, 'ACTIVE')
+            """, OTHER_TENANT_ACCOUNT_ID, OTHER_USER_ID);
+        jdbc.update("""
+            INSERT INTO ast_asset
+            (id, user_id, class_code, market_code, type, symbol, name, currency, quantity,
+             avg_cost, cost_basis, realized_pnl, status, feed_status)
+            VALUES (?, ?, 'STOCK', 'SSE', 'STOCK', '600519.SH', '其他租户标的', 'CNY', 0, 0, 0, 0, 'ACTIVE', 'ACTIVE')
+            """, OTHER_TENANT_ASSET_ID, OTHER_USER_ID);
+
+        jdbc.update("""
+            INSERT INTO ast_trade
+            (user_id, asset_id, cash_account_id, side, qty, price, amount, avg_cost_after,
+             cost_basis_after, realized_pnl_after, cost_delta, fx_rate, fx_rate_mode,
+             cash_balance_after, origin_batch_id, batch_entry_no, traded_at)
+            VALUES (?, ?, ?, 'BUY', 1, 100, 100, 100, 100, 0, 100, 1, 'FIXED', 4900,
+                    987654001, 1, '2026-11-30T10:00:00')
+            """, OTHER_USER_ID, OTHER_TENANT_ASSET_ID, OTHER_TENANT_ACCOUNT_ID);
+        jdbc.update("""
+            INSERT INTO ast_cash_flow
+            (user_id, cash_account_id, type, amount, currency, fx_rate, fx_rate_mode,
+             cash_balance_after, origin_batch_id, batch_entry_no, occurred_at)
+            VALUES (?, ?, 'DEPOSIT', 100, 'CNY', 1, 'FIXED', 100,
+                    987654002, 1, '2026-11-30T10:05:00')
+            """, OTHER_USER_ID, OTHER_TENANT_ACCOUNT_ID);
+
+        TenantContext.set(USER_ID);
+        assertThatThrownBy(() -> entryQueryService.list(null, OTHER_TENANT_ASSET_ID, null,
+                LocalDate.parse("2026-11-01"), LocalDate.parse("2026-12-01"), 20, null, "next"))
+                .isInstanceOfSatisfying(BizException.class,
+                        error -> assertThat(error.bizCode()).isEqualTo(BizCode.NOT_FOUND));
+        assertThatThrownBy(() -> entryQueryService.list(null, null, OTHER_TENANT_ACCOUNT_ID,
+                LocalDate.parse("2026-11-01"), LocalDate.parse("2026-12-01"), 20, null, "next"))
+                .isInstanceOfSatisfying(BizException.class,
+                        error -> assertThat(error.bizCode()).isEqualTo(BizCode.NOT_FOUND));
+
+        Map<String, Object> plain = entryQueryService.list(null, null, null,
+                LocalDate.parse("2026-11-30"), LocalDate.parse("2026-12-01"), 20, null, "next");
+        assertThat(toItems(plain)).isEmpty();
+        assertThat(((Number) ((Map<?, ?>) plain.get("summary")).get("count")).longValue()).isZero();
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> toItems(Map<String, Object> page) {
+        return (List<Map<String, Object>>) page.get("items");
     }
 
     // ===== 040：已发布 EOD 的组合边界保护 =====
@@ -627,6 +682,59 @@ class LedgerReadWriteIntegrationTest {
                         error -> assertThat(error.bizCode()).isEqualTo(BizCode.PARAM_INVALID));
     }
 
+    @Test
+    void openingBalanceAppearsAsReadOnlyLedgerEntry() {
+        LocalDate openedDate = LocalDate.parse("2026-11-20");
+        Map<String, Object> page = entryQueryService.list(null, null, null,
+                openedDate, openedDate, 20, null, "next");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> rows = (List<Map<String, Object>>) page.get("items");
+
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).get("source")).isEqualTo("CASH");
+        assertThat(rows.get(0).get("kind")).isEqualTo("OPENING");
+        assertThat(((Number) rows.get(0).get("id")).longValue()).isEqualTo(-ACCOUNT_ID);
+        assertThat(rows.get(0).get("amount")).isEqualTo("5000.00");
+        assertThat(rows.get(0).get("cashImpact")).isEqualTo("5000.00");
+        assertThat(rows.get(0).get("note")).isEqualTo("开户注资");
+        assertThat(rows.get(0).get("canAmend")).isEqualTo(false);
+        assertThat(rows.get(0).get("canVoid")).isEqualTo(false);
+        assertThat(((Map<?, ?>) page.get("summary")).get("netCashImpact")).isEqualTo("5000.00");
+
+        Map<String, Object> detail = entryQueryService.detail("CASH", -ACCOUNT_ID);
+        assertThat(detail.get("kind")).isEqualTo("OPENING");
+        assertThat(detail.get("accountId")).isEqualTo((long) ACCOUNT_ID);
+        assertThat(detail.get("canAmend")).isEqualTo(false);
+        assertThat(detail.get("canVoid")).isEqualTo(false);
+
+        long secondAccountId = OTHER_ACCOUNT_ID + 1;
+        jdbc.update("""
+            INSERT INTO ast_cash_account
+            (id, user_id, currency, account_name, balance, opening_balance, opened_at, adjustment, status)
+            VALUES (?, ?, 'CNY', '第二主账户', 1000, 1000, '2026-11-20T09:00:00', 0, 'ACTIVE')
+            """, secondAccountId, USER_ID);
+
+        Map<String, Object> openingPage1 = entryQueryService.list("OPENING", null, null,
+                openedDate, openedDate, 1, null, "next");
+        Map<String, Object> openingPage2 = entryQueryService.list("OPENING", null, null,
+                openedDate, openedDate, 1, (String) openingPage1.get("nextCursor"), "next");
+        Map<String, Object> openingBack = entryQueryService.list("OPENING", null, null,
+                openedDate, openedDate, 1, (String) openingPage2.get("prevCursor"), "prev");
+        assertThat(((Number) ((Map<?, ?>) ((List<?>) openingPage1.get("items")).get(0)).get("id")).longValue())
+                .isEqualTo(-ACCOUNT_ID);
+        assertThat(((Number) ((Map<?, ?>) ((List<?>) openingPage2.get("items")).get(0)).get("id")).longValue())
+                .isEqualTo(-secondAccountId);
+        assertThat(((Number) ((Map<?, ?>) ((List<?>) openingBack.get("items")).get(0)).get("id")).longValue())
+                .isEqualTo(-ACCOUNT_ID);
+
+        Map<String, Object> cashFlowsOnly = entryQueryService.list("DEPOSIT,WITHDRAW", null, null,
+                openedDate, openedDate, 20, null, "next");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> cashRows = (List<Map<String, Object>>) cashFlowsOnly.get("items");
+        assertThat(cashRows).isEmpty();
+        assertThat(((Map<?, ?>) cashFlowsOnly.get("summary")).get("count")).isEqualTo(0L);
+    }
+
     // ===== 062：流水详情 =====
 
     @Test
@@ -843,4 +951,7 @@ class LedgerReadWriteIntegrationTest {
         assertThat(items.get(0).get("marketValueCny")).isEqualTo("4200.00");
     }
 }
+
+
+
 

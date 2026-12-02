@@ -37,7 +37,7 @@ public class AdminQueryService {
                              SystemConfigService configService,
                              JdbcTemplate jdbcTemplate,
                              ObjectMapper objectMapper,
-                             @Value("${market.valuation.hourly-cron:0 0 * * * *}") String valuationCron) {
+                             @Value("${market.valuation.hourly-cron:0 12 * * * *}") String valuationCron) {
         this.auditMapper = auditMapper;
         this.userMapper = userMapper;
         this.configService = configService;

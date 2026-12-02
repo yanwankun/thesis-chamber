@@ -19,9 +19,6 @@
         <el-option value="GOLD" label="黄金" />
         <el-option value="CRYPTO" label="数字资产" />
       </el-select>
-      <el-select v-hover-dismiss v-model="filters.holding" placeholder="持仓状态" @change="resetAndLoad">
-        <el-option value="HOLDING" label="有持仓" />
-      </el-select>
       <el-button type="primary" @click="resetAndLoad">查询</el-button>
     </div>
 

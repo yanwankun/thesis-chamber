@@ -3,7 +3,7 @@
     <header class="page-header">
       <div>
         <h1>现金</h1>
-        <p>同币种账户分行显示；切换账户时余额曲线、三段式账页与最近流水均按独立 accountId 查询。</p>
+        <p>同币种账户分行显示；余额曲线支持全部现金账户/币种切换，点选曲线点可查看变动原因。</p>
       </div>
       <div class="flex">
         <el-button type="primary" @click="openCreateAccount">新建账户</el-button>
@@ -47,9 +47,28 @@
         <h3>账户余额曲线（原币）</h3>
         <div class="flex">
           <el-select v-hover-dismiss
+              v-model="selectedAccountId"
+              class="curve-account-select"
+              filterable
+              @change="onSelectedAccountChange"
+            >
+              <el-option-group
+                v-for="group in accountGroups"
+                :key="group.currency"
+                :label="group.currency"
+              >
+                <el-option
+                  v-for="item in group.items"
+                  :key="String(item.id)"
+                  :value="Number(item.id)"
+                  :label="item.accountName + ' · ' + formatMoney(item.balance, item.currency)"
+                />
+              </el-option-group>
+          </el-select>
+          <el-select v-hover-dismiss
               v-model="curveRange"
               style="width: 110px"
-              @change="loadCurve"
+              @change="onCurveSettingsChange"
             >
               <el-option value="7D" label="7 天" />
               <el-option value="30D" label="30 天" />
@@ -60,7 +79,7 @@
           <el-select v-hover-dismiss
               v-model="curveGranularity"
               style="width: 110px"
-              @change="loadCurve"
+              @change="onCurveSettingsChange"
             >
               <el-option value="1H" label="1 小时" />
               <el-option value="4H" label="4 小时" />
@@ -68,7 +87,60 @@
           </el-select>
         </div>
       </div>
-      <LineChart :points="curve.points" />
+      <LineChart
+        :points="displayCurvePoints"
+        :operations="curveOperations"
+        :calibrations="curveCalibrations"
+        curve-mode="step"
+        :height="340"
+        @point="onCurvePoint"
+        @operation="onCurveOperation"
+        @calibration="onCurveCalibration"
+      />
+      <div v-if="selectedCurvePoint" class="reason-panel" v-loading="pointReason.loading">
+        <div class="card-title">
+          <h3>变动原因</h3>
+          <span class="small muted">
+            {{ formatDateTime(selectedCurvePoint.bucketStart) }} ·
+            余额 {{ formatMoney(selectedCurvePoint.value, selectedCurrency) }}
+          </span>
+        </div>
+        <el-alert v-if="pointReason.error" type="error" show-icon :closable="false" :title="pointReason.error" class="mb" />
+        <div class="reason-summary">
+          <span>前值：<b class="num">{{ formatMoney(pointReason.previousValue, selectedCurrency) }}</b></span>
+          <span>
+            变动：
+            <b class="num" :class="pointReason.change != null && pointReason.change > 0 ? 'pos' : pointReason.change != null && pointReason.change < 0 ? 'neg' : ''">
+              {{ pointReason.change == null ? '—' : formatSigned(pointReason.change, selectedCurrency) }}
+            </b>
+          </span>
+          <span>流水影响：<b class="num">{{ formatSigned(pointReason.eventImpact, selectedCurrency) }}</b></span>
+          <span v-if="pointReason.truncated" class="muted">区间流水超过 100 条，仅显示最近 100 条</span>
+        </div>
+        <div class="table-scroll">
+          <table class="data">
+            <thead><tr><th>时间</th><th>原因</th><th>标的 / 账户</th><th>现金影响</th><th>金额</th><th>备注</th></tr></thead>
+            <tbody>
+              <tr v-for="row in pointReason.rows" :key="String(row.source) + String(row.id)" :class="{ void: row.voided }">
+                <td>{{ formatDateTime(row.occurredAt) }}</td>
+                <td>{{ reasonText(row.kind) }}</td>
+                <td>{{ row.symbol || row.accountName || '—' }}</td>
+                <td class="num">{{ formatSigned(row.cashImpact, selectedCurrency) }}</td>
+                <td class="num">{{ formatMoney(row.amount, row.currency || selectedCurrency) }}</td>
+                <td>{{ row.note || '—' }}</td>
+              </tr>
+              <tr v-if="!pointReason.rows.length && !pointReason.loading">
+                <td colspan="6" class="empty">该区间没有有效流水</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-if="pointReason.calibrations.length" class="reason-calibrations">
+          <div v-for="row in pointReason.calibrations" :key="String(row.batchId)" class="small">
+            校准：{{ formatDateTime(row.baselineAt) }} · {{ row.reason || '无说明' }}
+          </div>
+        </div>
+      </div>
     </section>
 
     <section class="grid grid-2 mb">
@@ -187,6 +259,7 @@ const accountsResult = ref<Record<string, any>>({});
 const currenciesResult = ref<Record<string, any>>({});
 const ratesResult = ref<Record<string, any>>({});
 const curve = ref<Record<string, any>>({});
+const curveOperationsResult = ref<Record<string, any>>({});
 const dailyFlow = ref<Record<string, any>>({});
 const recentEntriesResult = ref<Record<string, any>>({});
 const selectedAccountId = ref<number | null>(null);
@@ -194,6 +267,18 @@ const selectedCurrency = ref('CNY');
 const selectedRateCurrency = ref('');
 const curveRange = ref('30D');
 const curveGranularity = ref('DAY');
+const selectedCurvePoint = ref<Record<string, any> | null>(null);
+const pointReason = reactive({
+  loading: false,
+  error: '',
+  previousValue: null as number | null,
+  currentValue: null as number | null,
+  change: null as number | null,
+  eventImpact: 0,
+  truncated: false,
+  rows: [] as Record<string, any>[],
+  calibrations: [] as Record<string, any>[]
+});
 
 
 const flowRange = reactive({
@@ -267,6 +352,56 @@ const settle = computed(() => toRecord(dailyFlow.value.settle));
 const check = computed(() => toRecord(dailyFlow.value.check));
 const rates = computed(() => ratesResult.value);
 const recentEntries = computed(() => toArray<Record<string, any>>(recentEntriesResult.value.items));
+const curveOperations = computed(() => toArray<Record<string, any>>(curveOperationsResult.value.items));
+const curveCalibrations = computed(() => toArray<Record<string, any>>(curve.value.calibrations)
+  .filter(row => String(row.subjectType) === 'CASH' && Number(row.subjectId) === Number(selectedAccountId.value)));
+const displayCurvePoints = computed(() => {
+  const rows = toArray<Record<string, any>>(curve.value.points);
+  const validIndexes = rows
+    .map((row, index) => ({ row, index }))
+    .filter(item => item.row.value !== null && item.row.value !== undefined && item.row.value !== '')
+    .map(item => item.index);
+  if (!validIndexes.length) return [];
+
+  const first = validIndexes[0];
+  const last = validIndexes[validIndexes.length - 1];
+  const start = Math.max(0, first - 1);
+  const end = Math.min(rows.length - 1, last + 1);
+  const focused = rows.slice(start, end + 1);
+  const granularity = String(curve.value.granularity ?? 'DAY').toUpperCase();
+
+  function bucketTime(value: unknown): Date {
+    const parsed = new Date(String(value));
+    if (Number.isNaN(parsed.getTime())) throw new Error('invalid bucket');
+    return parsed;
+  }
+
+  function bucketKey(date: Date): string {
+    const pad = (value: number, length = 2) => String(value).padStart(length, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  }
+
+  function paddedBucket(value: unknown, direction: -1 | 1): Record<string, any> {
+    const bucket = bucketTime(value);
+    const step = granularity === '1H' ? 3600_000
+      : granularity === '4H' ? 4 * 3600_000
+      : granularity === 'DAY' ? 24 * 3600_000
+      : 24 * 3600_000;
+    return {
+      bucketStart: bucketKey(new Date(bucket.getTime() + direction * step)),
+      capturedAt: null,
+      value: null,
+      dailyPnl: null,
+      netCashFlow: null,
+      isEod: false,
+      preBaseline: false
+    };
+  }
+
+  if (first === 0) focused.unshift(paddedBucket(focused[0].bucketStart, -1));
+  if (last === rows.length - 1) focused.push(paddedBucket(focused[focused.length - 1].bucketStart, 1));
+  return focused;
+});
 const flowText = computed(() => {
   if (dailyFlow.value.provisional === true) return '区间为临时口径，正式发布后以服务端为准';
   return '外部资金 + 交易结算 + 校准调整 = 期末 - 期初';
@@ -275,6 +410,23 @@ const flowText = computed(() => {
 function currencyMeta(code: string): string {
   const row = toArray<Record<string, any>>(currenciesResult.value.currencies).find(item => String(item.code) === code);
   return row?.name == null ? '' : String(row.name);
+}
+
+function preferredAccount(items: Record<string, any>[]): Record<string, any> | undefined {
+  return items.find(item => String(item.currency ?? '').toUpperCase() === baseCurrencyCode.value) ?? items[0];
+}
+
+function resetCurveReason(): void {
+  selectedCurvePoint.value = null;
+  pointReason.loading = false;
+  pointReason.error = '';
+  pointReason.previousValue = null;
+  pointReason.currentValue = null;
+  pointReason.change = null;
+  pointReason.eventImpact = 0;
+  pointReason.truncated = false;
+  pointReason.rows = [];
+  pointReason.calibrations = [];
 }
 
 async function load(): Promise<void> {
@@ -287,12 +439,16 @@ async function load(): Promise<void> {
     ]);
     accountsResult.value = accountResult;
     currenciesResult.value = currencyResult;
-    const first = toArray<Record<string, any>>(accountResult.items)[0];
-    ensureRateCurrency(first?.currency == null ? undefined : String(first.currency));
-    if (selectedAccountId.value === null && first) selectAccount(first);
-    else {
-      await Promise.all([loadCurve(), loadDailyFlow(), loadRates(), loadRecentEntries()]);
+    const items = toArray<Record<string, any>>(accountResult.items);
+    const preferred = preferredAccount(items);
+    ensureRateCurrency(preferred?.currency == null ? undefined : String(preferred.currency));
+    const currentExists = items.some(item => Number(item.id) === Number(selectedAccountId.value));
+    if (!currentExists && preferred) {
+      selectedAccountId.value = Number(preferred.id);
+      selectedCurrency.value = String(preferred.currency ?? baseCurrencyCode.value);
+      ensureRateCurrency(selectedCurrency.value);
     }
+    await Promise.all([loadCurveBundle(false), loadDailyFlow(), loadRates(), loadRecentEntries()]);
   } catch (error) {
     errorMessage.value = getErrorMessage(error, '现金数据加载失败');
   } finally {
@@ -304,7 +460,23 @@ async function selectAccount(item: Record<string, any>): Promise<void> {
   selectedAccountId.value = Number(item.id);
   selectedCurrency.value = String(item.currency ?? 'CNY');
   ensureRateCurrency(selectedCurrency.value);
-  await Promise.all([loadCurve(), loadDailyFlow(), loadRates(), loadRecentEntries()]);
+  await Promise.all([loadCurveBundle(false), loadDailyFlow(), loadRates(), loadRecentEntries()]);
+}
+
+async function onSelectedAccountChange(): Promise<void> {
+  const current = accounts.value.find(item => Number(item.id) === Number(selectedAccountId.value));
+  selectedCurrency.value = String(current?.currency ?? selectedCurrency.value);
+  ensureRateCurrency(selectedCurrency.value);
+  await Promise.all([loadCurveBundle(false), loadDailyFlow(), loadRates(), loadRecentEntries()]);
+}
+
+async function onCurveSettingsChange(): Promise<void> {
+  await loadCurveBundle(true);
+}
+
+async function loadCurveBundle(clearSelection: boolean): Promise<void> {
+  if (clearSelection) resetCurveReason();
+  await Promise.allSettled([loadCurve(), loadCurveOperations()]);
 }
 
 async function loadCurve(): Promise<void> {
@@ -317,6 +489,24 @@ async function loadCurve(): Promise<void> {
     cashAccountId: selectedAccountId.value,
     range: curveRange.value,
     granularity: curveGranularity.value
+  });
+}
+
+async function loadCurveOperations(): Promise<void> {
+  if (!selectedAccountId.value) {
+    curveOperationsResult.value = {};
+    return;
+  }
+  const rangeDays = curveRange.value === '7D' ? 7
+    : curveRange.value === '90D' ? 90
+    : curveRange.value === '1Y' ? 365
+    : curveRange.value === 'ALL' ? 3650 : 30;
+  curveOperationsResult.value = await dashboardApi.operations({
+    from: localDateDaysAgo(rangeDays),
+    to: localDate(),
+    granularity: curveGranularity.value,
+    bucketMode: 'VALUATION',
+    accountId: selectedAccountId.value
   });
 }
 
@@ -342,6 +532,116 @@ async function loadRates(): Promise<void> {
     return;
   }
   ratesResult.value = await cashApi.rates({ currency: selectedRateCurrency.value });
+}
+
+function numericValue(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function parseTime(value: unknown): Date | null {
+  if (value === null || value === undefined || value === '') return null;
+  const parsed = new Date(String(value));
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function formatSigned(value: unknown, currency?: unknown): string {
+  const parsed = Number(value ?? 0);
+  const safe = Number.isFinite(parsed) ? parsed : 0;
+  return (safe > 0 ? '+' : '') + formatMoney(safe, currency);
+}
+
+function reasonText(kind: unknown): string {
+  const map: Record<string, string> = {
+    BUY: '买入资产',
+    SELL: '卖出资产',
+    DEPOSIT: '入金',
+    WITHDRAW: '出金',
+    REVERSE: '红冲凭证',
+    OPENING: '开户注资'
+  };
+  return map[String(kind ?? '').toUpperCase()] ?? String(kind ?? '—');
+}
+
+function curvePointIndex(row: Record<string, any>): number {
+  const target = parseTime(row.bucketStart ?? row.baselineAt);
+  if (!target) return -1;
+  const points = toArray<Record<string, any>>(curve.value.points);
+  let exact = points.findIndex(point => parseTime(point.bucketStart)?.getTime() === target.getTime());
+  if (exact >= 0) return exact;
+  exact = points.findIndex(point => {
+    const bucketStart = parseTime(point.bucketStart);
+    return bucketStart != null && bucketStart.getTime() >= target.getTime();
+  });
+  return exact;
+}
+
+async function onCurvePoint(row: Record<string, any>): Promise<void> {
+  selectedCurvePoint.value = row;
+  await loadCurveReason(row);
+}
+
+function onCurveOperation(row: Record<string, any>): void {
+  const index = curvePointIndex(row);
+  const point = toArray<Record<string, any>>(curve.value.points)[index];
+  if (point) void onCurvePoint(point);
+}
+
+function onCurveCalibration(row: Record<string, any>): void {
+  const index = curvePointIndex(row);
+  const point = toArray<Record<string, any>>(curve.value.points)[index];
+  if (point) void onCurvePoint(point);
+}
+
+async function loadCurveReason(row: Record<string, any>): Promise<void> {
+  if (!selectedAccountId.value || !row) return;
+  const points = toArray<Record<string, any>>(curve.value.points);
+  const index = points.findIndex(point => String(point.bucketStart) === String(row.bucketStart));
+  if (index < 0) return;
+  const current = points[index];
+  const previous = index > 0 ? points[index - 1] : null;
+  const bucketStart = parseTime(current.bucketStart);
+  const bucketEnd = parseTime(current.bucketEnd ?? current.capturedAt ?? current.bucketStart);
+  if (!bucketStart || !bucketEnd) return;
+  const currentValue = numericValue(current.value);
+  const previousValue = previous == null ? null : numericValue(previous.value);
+  pointReason.loading = true;
+  pointReason.error = '';
+  pointReason.previousValue = previousValue;
+  pointReason.currentValue = currentValue;
+  pointReason.change = previousValue == null || currentValue == null ? null : currentValue - previousValue;
+  try {
+    const result = await ledgerApi.entries({
+      accountId: selectedAccountId.value,
+      from: localDate(bucketStart),
+      to: localDate(bucketEnd),
+      limit: 100,
+      direction: 'next'
+    });
+    const rows = toArray<Record<string, any>>(result.items).filter(item => {
+      if (item.voided === true) return false;
+      const occurredAt = parseTime(item.occurredAt);
+      return occurredAt != null && occurredAt.getTime() > bucketStart.getTime()
+        && occurredAt.getTime() <= bucketEnd.getTime();
+    });
+    pointReason.rows = rows;
+    pointReason.eventImpact = rows.reduce((sum, item) => sum + (numericValue(item.cashImpact) ?? 0), 0);
+    pointReason.truncated = result.hasMore === true;
+    pointReason.calibrations = curveCalibrations.value.filter(item => {
+      if (item.reverted === true) return false;
+      const baselineAt = parseTime(item.baselineAt);
+      return baselineAt != null && baselineAt.getTime() > bucketStart.getTime()
+        && baselineAt.getTime() <= bucketEnd.getTime();
+    });
+  } catch (error) {
+    pointReason.rows = [];
+    pointReason.calibrations = [];
+    pointReason.eventImpact = 0;
+    pointReason.error = getErrorMessage(error, '变动原因加载失败');
+  } finally {
+    pointReason.loading = false;
+  }
 }
 
 function ensureRateCurrency(preferred?: string): void {
@@ -429,4 +729,25 @@ onBeforeUnmount(() => {
 
 <style scoped>
 tr.selected td { background: #edf2f7; }
+.curve-account-select { width: 280px; }
+.reason-panel {
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r);
+  background: var(--wash);
+}
+.reason-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  margin-bottom: 10px;
+  color: var(--ink-2);
+}
+.reason-calibrations {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--rule-2);
+  color: var(--ink-2);
+}
 </style>

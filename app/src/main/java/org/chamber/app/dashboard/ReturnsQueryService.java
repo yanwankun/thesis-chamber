@@ -46,7 +46,14 @@ public class ReturnsQueryService {
     @Transactional(readOnly = true)
     public Map<String, Object> summary(LocalDate requestedFrom, LocalDate requestedTo,
                                        String granularityRaw, Long assetId, int pageNo, int pageSize) {
+        return summary(requestedFrom, requestedTo, granularityRaw, assetId, pageNo, pageSize, "ASC");
+    }
+
+    public Map<String, Object> summary(LocalDate requestedFrom, LocalDate requestedTo,
+                                       String granularityRaw, Long assetId, int pageNo, int pageSize,
+                                       String orderRaw) {
         String granularity = normalizeGranularity(granularityRaw);
+        String order = normalizeOrder(orderRaw);
         LocalDate to = requestedTo == null ? LocalDate.now() : requestedTo;
         LocalDate from = requestedFrom == null ? to.minusDays(29) : requestedFrom;
         boolean truncated = false;
@@ -54,10 +61,14 @@ public class ReturnsQueryService {
             from = to.minusDays(29); truncated = true;
         }
         if (from.isAfter(to)) throw new BizException(BizCode.PARAM_INVALID, "from 不可晚于 to");
-        List<ValValuationSnapshot> snapshots = valuationSnapshots(from, to);
+        // 多取一天快照，保证 from 首日能取到前一日收盘作为期初持仓（与 attribution 同口径）。
+        List<ValValuationSnapshot> snapshots = "HOUR".equals(granularity)
+                ? valuationSnapshots(from.minusDays(1), to)
+                : financialDaySnapshots(from.minusDays(1), to);
         if (assetId != null && assetMapper.selectById(assetId) == null)
             throw new BizException(BizCode.NOT_FOUND, "资产不存在");
         List<Map<String, Object>> buckets = buckets(snapshots, from, to, granularity, assetId);
+        if ("DESC".equals(order)) Collections.reverse(buckets);
         Map<String, Object> kpi = kpi(buckets, granularity);
         int safePage = Math.max(1, pageNo), safeSize = Math.min(Math.max(1, pageSize), PAGE_MAX);
         int first = Math.min((safePage - 1) * safeSize, buckets.size());
@@ -74,12 +85,18 @@ public class ReturnsQueryService {
     @Transactional(readOnly = true)
     public Map<String, Object> attribution(LocalDate from, LocalDate to, String granularityRaw,
                                            Long assetId, int topN) {
+        return attribution(from, to, granularityRaw, assetId, topN, "ASC");
+    }
+
+    public Map<String, Object> attribution(LocalDate from, LocalDate to, String granularityRaw,
+                                           Long assetId, int topN, String orderRaw) {
         String granularity = normalizeGranularity(granularityRaw);
+        String order = normalizeOrder(orderRaw);
         if (from == null || to == null) throw new BizException(BizCode.PARAM_INVALID, "from/to 必填");
         if (from.isAfter(to)) throw new BizException(BizCode.PARAM_INVALID, "from 不可晚于 to");
         int maxDays = switch (granularity) { case "MONTH" -> 120; case "YEAR" -> 30; default -> 366; };
         if (from.plusDays(maxDays).isBefore(to)) throw new BizException(BizCode.PARAM_INVALID, "区间跨度超上限");
-        List<ValValuationSnapshot> snapshots = valuationSnapshots(from.minusDays(1), to);
+        List<ValValuationSnapshot> snapshots = financialDaySnapshots(from.minusDays(1), to);
         List<Map<String, Object>> buckets = new ArrayList<>();
         LocalDate generatedTo = generatedTo(snapshots, to);
         for (LocalDate date = from; !date.isAfter(generatedTo); date = date.plusDays(1)) {
@@ -131,6 +148,7 @@ public class ReturnsQueryService {
             bucket.put("periodPnl", money(sum, 2));
             bucket.put("sumItemsPnl", money(sum, 2));
             bucket.put("passed", true);
+            bucket.put("provisional", isProvisional(end, date));
             bucket.put("items", visible);
             bucket.put("others", others);
             buckets.add(bucket);
@@ -144,6 +162,7 @@ public class ReturnsQueryService {
         identity.put("diff", "0.00");
         identity.put("passed", true);
         identity.put("residualTo", null);
+        if ("DESC".equals(order)) Collections.reverse(buckets);
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("from", from); response.put("to", to); response.put("granularity", granularity);
         response.put("currency", "CNY"); response.put("identity", identity); response.put("buckets", buckets);
@@ -209,7 +228,7 @@ public class ReturnsQueryService {
             ValValuationSnapshot latest = latest(snapshots, date);
             // 无当日快照不生成明细桶，避免把缺失日期渲染成整页“缺失”。
             if (latest == null) continue;
-            ValValuationSnapshot previous = date.equals(from) ? null : latest(snapshots, date.minusDays(1));
+            ValValuationSnapshot previous = latest(snapshots, date.minusDays(1));
             List<ValHoldingSnapshot> endHoldings = holdings(latest);
             List<ValHoldingSnapshot> beginHoldings = previous == null ? List.of() : holdings(previous);
             Map<Long, ValHoldingSnapshot> beginMap = new HashMap<>();
@@ -238,6 +257,7 @@ public class ReturnsQueryService {
             row.put("dailyPnlRate", latest.getDailyPnlRate());
             row.put("netCashFlow", latest.getNetCashFlow());
             row.put("hasData", true); row.put("recomputed", true); row.put("preBaseline", false);
+            row.put("provisional", isProvisional(latest, date));
             List<Map<String, Object>> top = new ArrayList<>();
             for (var contributor : contributors.subList(0, Math.min(2, contributors.size()))) {
                 top.add(Map.of("symbol", contributor.getKey(), "pnl", money(contributor.getValue(), 2)));
@@ -249,6 +269,25 @@ public class ReturnsQueryService {
             return aggregatePeriods(result, granularity);
         }
         return result;
+    }
+
+    /**
+     * 只有该财务日的 EOD 快照才视为定型；当前日盘中最新快照是“进行中”口径，可随价格变化。
+     */
+    private boolean isProvisional(ValValuationSnapshot snapshot, LocalDate businessDate) {
+        if (snapshot == null) return true;
+        // 历史财务日已经结束；个别跨市场 EOD 标记缺失时不应把整天永久显示为“进行中”。
+        if (businessDate.isBefore(LocalDate.now())) return false;
+        return snapshot.getIsEod() == null || snapshot.getIsEod() != 1
+                || !businessDate.equals(snapshot.getCurEodDate());
+    }
+
+    private String normalizeOrder(String value) {
+        String normalized = value == null || value.isBlank() ? "ASC" : value.toUpperCase(Locale.ROOT);
+        if (!Set.of("ASC", "DESC").contains(normalized)) {
+            throw new BizException(BizCode.PARAM_INVALID, "order 只支持 ASC|DESC");
+        }
+        return normalized;
     }
 
     /** 085：月/年由可比日桶聚合；服务端不虚构缺失期。 */
@@ -275,6 +314,7 @@ public class ReturnsQueryService {
             aggregated.put("dailyPnl", money(pnl, 2));
             aggregated.put("netCashFlow", money(cash, 2));
             aggregated.put("hasData", rows.stream().anyMatch(row -> Boolean.TRUE.equals(row.get("hasData"))));
+            aggregated.put("provisional", rows.stream().anyMatch(row -> Boolean.TRUE.equals(row.get("provisional"))));
             aggregated.put("recomputed", true);
             aggregated.put("preBaseline", false);
             aggregated.put("topContributors", rows.get(rows.size() - 1).get("topContributors"));
@@ -288,12 +328,22 @@ public class ReturnsQueryService {
         List<Map<String, Object>> result = new ArrayList<>();
         ValValuationSnapshot previous = null;
         for (ValValuationSnapshot current : snapshots) {
+            // summary 多取了一天快照（供首日期初值），小时桶只保留 from 起的行。
+            if (current.getCapturedAt().toLocalDate().isBefore(from)) {
+                continue;
+            }
             boolean firstAfterEod = previous != null && previous.getIsEod() != null && previous.getIsEod() == 1;
             BigDecimal cashFlow = cashFlowBetween(previous == null ? current.getCapturedAt() : previous.getCapturedAt(),
                     current.getCapturedAt());
-            BigDecimal hourPnl = firstAfterEod || current.getDailyPnl() == null
-                    || (previous != null && previous.getDailyPnl() == null) ? null
+            BigDecimal hourPnl = firstAfterEod || previous == null || current.getDailyPnl() == null
+                    || previous.getDailyPnl() == null ? null
                     : current.getDailyPnl().subtract(previous.getDailyPnl()).subtract(cashFlow);
+            // 纯 0 小时行（无盈亏、无跨 EOD 标记）没有信息量，跳过以避免整页 0.00 噪声；
+            // 快照本身仍保留，市值曲线与对账口径不变。
+            if (hourPnl != null && hourPnl.signum() == 0) {
+                previous = current;
+                continue;
+            }
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("bucketStart", current.getCapturedAt().truncatedTo(java.time.temporal.ChronoUnit.HOURS));
             row.put("bucketEnd", current.getCapturedAt().truncatedTo(java.time.temporal.ChronoUnit.HOURS).plusHours(1));
@@ -338,10 +388,22 @@ public class ReturnsQueryService {
      */
     private LocalDate generatedTo(List<ValValuationSnapshot> snapshots, LocalDate requestedTo) {
         if (snapshots.isEmpty()) return requestedTo.minusDays(1);
-        LocalDate lastSnapshotDate = snapshots.get(snapshots.size() - 1).getCapturedAt().toLocalDate();
+        LocalDate lastSnapshotDate = snapshots.stream()
+                .map(ValValuationSnapshot::getBusinessDate)
+                .filter(Objects::nonNull)
+                .max(LocalDate::compareTo)
+                .orElseGet(() -> snapshots.get(snapshots.size() - 1).getCapturedAt().toLocalDate());
         LocalDate availableTo = requestedTo.isAfter(lastSnapshotDate) ? lastSnapshotDate : requestedTo;
         LocalDate today = LocalDate.now();
         return availableTo.isAfter(today) ? today : availableTo;
+    }
+    /**
+     * 收益日历按财务日聚合；跨市场 EOD 快照可能落在下一自然日，必须按 business_date 取数。
+     */
+    private List<ValValuationSnapshot> financialDaySnapshots(LocalDate from, LocalDate to) {
+        return valuationMapper.selectList(new QueryWrapper<ValValuationSnapshot>()
+                .eq("is_current", 1).ge("business_date", from).le("business_date", to)
+                .orderByAsc("business_date").orderByAsc("captured_at").orderByAsc("id"));
     }
     private List<ValValuationSnapshot> valuationSnapshots(LocalDate from, LocalDate to) {
         return valuationMapper.selectList(new QueryWrapper<ValValuationSnapshot>()
@@ -351,6 +413,17 @@ public class ReturnsQueryService {
     }
 
     private ValValuationSnapshot latest(List<ValValuationSnapshot> snapshots, LocalDate date) {
+        // 跨市场快照可能落在次日 00:00；财务日已定型时必须固定使用 EOD，而不是被后续快照覆盖。
+        Optional<ValValuationSnapshot> byEod = snapshots.stream()
+                .filter(row -> date.equals(row.getCurEodDate()) && Integer.valueOf(1).equals(row.getIsEod()))
+                .max(Comparator.comparing(ValValuationSnapshot::getCapturedAt).thenComparing(ValValuationSnapshot::getId));
+        if (byEod.isPresent()) return byEod.get();
+
+        Optional<ValValuationSnapshot> byBusinessDate = snapshots.stream()
+                .filter(row -> date.equals(row.getBusinessDate()))
+                .max(Comparator.comparing(ValValuationSnapshot::getCapturedAt).thenComparing(ValValuationSnapshot::getId));
+        if (byBusinessDate.isPresent()) return byBusinessDate.get();
+
         return snapshots.stream().filter(row -> !row.getCapturedAt().toLocalDate().isAfter(date))
                 .max(Comparator.comparing(ValValuationSnapshot::getCapturedAt).thenComparing(ValValuationSnapshot::getId))
                 .orElse(null);

@@ -3,30 +3,53 @@
     <header class="page-header">
       <div>
         <h1>流水</h1>
-        <p>买卖、红冲与出入金统一游标分页；修订、反向凭证与校准前只读状态均由服务端返回。</p>
+        <p>买卖、红冲、出入金与开户注资统一游标分页；修订、反向凭证与校准前只读状态均由服务端返回。</p>
       </div>
       <div class="flex">
         <el-button type="primary" @click="entryDialogVisible = true">记一笔</el-button>
         <el-button @click="calibrationVisible = true">账实核对</el-button>
-        <el-button @click="load">刷新</el-button>
       </div>
     </header>
 
     <div class="card filters">
-      <el-select v-hover-dismiss v-model="filters.types" clearable placeholder="流水类型" @change="resetAndLoad">
-        <el-option value="BUY,SELL,REVERSE,DEPOSIT,WITHDRAW" label="全部" />
+      <el-select v-hover-dismiss v-model="filters.types" clearable placeholder="流水类型" @change="changeType">
+        <el-option value="BUY,SELL,REVERSE,DEPOSIT,WITHDRAW,OPENING" label="全部" />
         <el-option value="BUY,SELL" label="买卖" />
-        <el-option value="DEPOSIT,WITHDRAW" label="出入金" />
+        <el-option value="DEPOSIT,WITHDRAW,OPENING" label="出入金" />
         <el-option value="REVERSE" label="红冲" />
       </el-select>
-      <el-input v-model.number="filters.assetId" placeholder="标的 ID" clearable @change="resetAndLoad" />
-      <el-input v-model.number="filters.accountId" placeholder="账户 ID" clearable @change="resetAndLoad" />
-      <div class="hover-dismiss" v-hover-dismiss>
-  <el-date-picker v-model="filters.from" type="date" value-format="YYYY-MM-DD" @change="resetAndLoad" />
-</div>
-      <div class="hover-dismiss" v-hover-dismiss>
-  <el-date-picker v-model="filters.to" type="date" value-format="YYYY-MM-DD" @change="resetAndLoad" />
-</div>
+      <el-select v-hover-dismiss v-model="filters.assetId" clearable filterable placeholder="标的" :disabled="cashOnly" @change="resetAndLoad">
+        <el-option
+          v-for="item in assetOptions"
+          :key="String(item.id)"
+          :value="item.id"
+          :label="item.label"
+        />
+      </el-select>
+      <el-select v-hover-dismiss v-model="filters.accountId" clearable filterable placeholder="账户" :disabled="tradeOnly" @change="resetAndLoad">
+        <el-option
+          v-for="item in accountOptions"
+          :key="String(item.id)"
+          :value="item.id"
+          :label="item.label"
+        />
+      </el-select>
+      <div class="hover-dismiss" v-hover-dismiss @click="openDateRange">
+        <el-date-picker
+          v-model="filters.dateRange"
+          type="daterange"
+          value-format="YYYY-MM-DD"
+          range-separator="至"
+          start-placeholder="开始日期"
+          end-placeholder="结束日期"
+          :clearable="false"
+          ref="dateRangePicker"
+          :shortcuts="dateShortcuts"
+          style="width: 270px"
+          class="date-range-trigger"
+          @change="resetAndLoad"
+        />
+      </div>
       <el-button type="primary" @click="resetAndLoad">查询</el-button>
     </div>
 
@@ -128,7 +151,8 @@ import CalibrationDialog from '../components/CalibrationDialog.vue';
 import CursorPager from '../components/CursorPager.vue';
 import EntryDetailDialog from '../components/EntryDetailDialog.vue';
 import LedgerEntryDialog from '../components/LedgerEntryDialog.vue';
-import { ledgerApi } from '../api/endpoints';
+import type { DatePickerInstance } from 'element-plus';
+import { assetApi, cashApi, ledgerApi } from '../api/endpoints';
 import { errorMessage as getErrorMessage, formatDateTime, formatMoney, formatQty, localDate, localDateDaysAgo, toArray, toRecord } from '../utils/format';
 import { onLedgerRefreshed } from '../utils/events';
 
@@ -146,14 +170,77 @@ const filters = reactive({
   types: '',
   assetId: undefined as number | undefined,
   accountId: undefined as number | undefined,
-  from: localDateDaysAgo(365),
-  to: localDate(),
+  dateRange: [localDateDaysAgo(30), localDate()] as [string, string],
   limit: 20,
   cursor: undefined as string | undefined
 });
 const detail = reactive<{ visible: boolean; source: string; id?: number | null }>({
   visible: false, source: 'TRADE', id: null
 });
+
+interface FilterOption {
+  id: number;
+  label: string;
+}
+const assetOptions = ref<FilterOption[]>([]);
+const accountOptions = ref<FilterOption[]>([]);
+const dateRangePicker = ref<DatePickerInstance | null>(null);
+
+function openDateRange(): void {
+  dateRangePicker.value?.handleOpen();
+}
+// 买卖只按标的过滤；出入金只按账户过滤。混合类型保留两个筛选入口。
+const tradeOnly = computed(() => filters.types === 'BUY,SELL');
+const cashOnly = computed(() => filters.types === 'DEPOSIT,WITHDRAW,OPENING');
+
+function monthsAgo(months: number): Date {
+  const end = new Date();
+  const year = end.getFullYear();
+  const month = end.getMonth() - months;
+  const normalizedYear = year + Math.floor(month / 12);
+  const normalizedMonth = ((month % 12) + 12) % 12;
+  const lastDay = new Date(normalizedYear, normalizedMonth + 1, 0).getDate();
+  return new Date(normalizedYear, normalizedMonth, Math.min(end.getDate(), lastDay));
+}
+
+const dateShortcuts = [
+  { text: '近 1 周', value: () => [localDateDaysAgo(6), localDate()] as [string, string] },
+  { text: '近 1 个月', value: () => [localDate(monthsAgo(1)), localDate()] as [string, string] },
+  { text: '近 3 个月', value: () => [localDate(monthsAgo(3)), localDate()] as [string, string] },
+  { text: '近半年', value: () => [localDate(monthsAgo(6)), localDate()] as [string, string] },
+  { text: '近 1 年', value: () => [localDate(monthsAgo(12)), localDate()] as [string, string] }
+];
+
+function assetLabel(item: Record<string, any>): string {
+  const symbol = String(item.symbol ?? '').trim();
+  const name = String(item.name ?? '').trim();
+  return [symbol, name].filter(Boolean).join(' · ') || String(item.id ?? '');
+}
+
+function accountLabel(item: Record<string, any>): string {
+  const name = String(item.accountName ?? '').trim();
+  const currency = String(item.currency ?? '').trim();
+  return [name, currency].filter(Boolean).join(' · ') || String(item.id ?? '');
+}
+
+async function loadFilterOptions(): Promise<void> {
+  try {
+    const [assetResult, accountResult] = await Promise.all([
+      assetApi.list({ pageNo: 1, pageSize: 200 }),
+      cashApi.list()
+    ]);
+    assetOptions.value = toArray<Record<string, any>>(assetResult.items).map(item => ({
+      id: Number(item.id),
+      label: assetLabel(item)
+    })).filter(item => Number.isFinite(item.id) && item.id > 0);
+    accountOptions.value = toArray<Record<string, any>>(accountResult.items).map(item => ({
+      id: Number(item.id),
+      label: accountLabel(item)
+    })).filter(item => Number.isFinite(item.id) && item.id > 0);
+  } catch {
+    // 筛选项加载失败不阻塞流水查询；仍可按类型和日期查询。
+  }
+}
 
 const items = computed(() => toArray<Record<string, any>>(result.value.items));
 const summary = computed(() => toRecord(result.value.summary));
@@ -177,8 +264,8 @@ async function load(): Promise<void> {
       types: filters.types,
       assetId: filters.assetId,
       accountId: filters.accountId,
-      from: filters.from,
-      to: filters.to,
+      from: filters.dateRange[0],
+      to: filters.dateRange[1],
       limit: filters.limit,
       cursor: filters.cursor,
       direction: direction.value
@@ -189,6 +276,12 @@ async function load(): Promise<void> {
   } finally {
     loading.value = false;
   }
+}
+
+function changeType(): void {
+  if (tradeOnly.value) filters.accountId = undefined;
+  if (cashOnly.value) filters.assetId = undefined;
+  resetAndLoad();
 }
 
 function resetAndLoad(): void {
@@ -247,6 +340,7 @@ onMounted(() => {
   window.addEventListener('chamber:ledger-refreshed', handleRefresh);
   window.addEventListener('chamber:ledger-batch-pending', handlePendingBatch);
   void load();
+  void loadFilterOptions();
 });
 
 onBeforeUnmount(() => {
@@ -257,4 +351,21 @@ onBeforeUnmount(() => {
 
 <style scoped>
 pre { white-space: pre-wrap; word-break: break-all; margin: 10px 0 0; color: var(--ink-2); }
+.date-range-trigger {
+  cursor: pointer;
+}
+
+.date-range-trigger :deep(.el-range-input),
+.date-range-trigger :deep(.el-range-separator),
+.date-range-trigger :deep(.el-input__prefix),
+.date-range-trigger :deep(.el-input__suffix) {
+  pointer-events: none;
+}
 </style>
+
+
+
+
+
+
+

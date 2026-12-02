@@ -4,6 +4,8 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -79,10 +81,16 @@ public class HourlyValuationWorker {
         this.klineMapper = klineMapper;
     }
 
-    @Scheduled(cron = "${market.valuation.hourly-cron:0 0 * * * *}", zone = "Asia/Shanghai")
+    /*
+     * 上一小时收盘后再估值：K 线任务默认 HH:05 补数，估值任务错峰到 HH:12。
+     * 这样 hasTradingBar 检查的是 closed=1 的上一整点，避免当前小时 K 线未收盘导致整点被跳过。
+     */
+    @Scheduled(cron = "${market.valuation.hourly-cron:0 12 * * * *}", zone = "Asia/Shanghai")
     @Transactional
     public void hourly() {
-        boolean accepted = taskLock.tryRun(() -> publish(LocalDateTime.now(), false));
+        LocalDateTime valuationHour = LocalDateTime.now().minusHours(1)
+                .truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+        boolean accepted = taskLock.tryRun(() -> publish(valuationHour, false));
         if (!accepted) {
             log.info("hourly valuation skipped: another valuation task holds the lock");
         }
@@ -260,13 +268,28 @@ public class HourlyValuationWorker {
         if (assets.isEmpty() && accounts.isEmpty()) {
             return;
         }
-        LocalDateTime capturedAt = eodOnly ? eodBoundary(assets, requestedAt) : requestedAt;
-        if (capturedAt == null) {
-            return;
+        LocalDateTime capturedAt = requestedAt;
+        LocalDate eodBusinessDate = null;
+        if (eodOnly) {
+            // 040/049：与交易守卫同口径——候选业务日全部市场结算点的最大绝对时刻到了才定型。
+            EodPlan plan = pendingEod(assets, requestedAt);
+            if (plan == null) {
+                return;
+            }
+            if (hasEod(assets, plan.businessDate())) {
+                return;
+            }
+            capturedAt = plan.capturedAt();
+            eodBusinessDate = plan.businessDate();
+            // 截止点与整点重合时快照已存在，直接补标 EOD。
+            if (valuationMapper.selectCount(new QueryWrapper<ValValuationSnapshot>()
+                    .eq("is_current", 1).eq("captured_at", capturedAt)) > 0) {
+                markEod(capturedAt, eodBusinessDate);
+                return;
+            }
         }
-        if (hasEod(assets, capturedAt.toLocalDate())
-                || valuationMapper.selectCount(new QueryWrapper<ValValuationSnapshot>()
-                        .eq("captured_at", capturedAt)) > 0) {
+        if (valuationMapper.selectCount(new QueryWrapper<ValValuationSnapshot>()
+                .eq("captured_at", capturedAt)) > 0) {
             return;
         }
         var events = events(userId);
@@ -277,23 +300,47 @@ public class HourlyValuationWorker {
         if (!eodOnly && valuedAssets.stream().noneMatch(item -> item.getQuantity().signum() > 0)) return;
         valuationService.buildAndPublish(userId, 0L, capturedAt, valuedAssets, accounts, events, state);
         if (eodOnly) {
-            markEod(capturedAt);
+            markEod(capturedAt, eodBusinessDate);
         }
     }
 
-    private LocalDateTime eodBoundary(List<AstAsset> assets, LocalDateTime now) {
-        LocalDateTime latest = null;
+    /**
+     * 040/049：与交易守卫 portfolioBoundary 同口径。
+     * 候选业务日 = 各市场最近已结算边界中最大的业务日；
+     * 组合截止点 = 该业务日所有市场结算边界的最大绝对时刻（跨时区按 Instant 比较）。
+     * 未到截止点返回 null，当天不定型。
+     */
+    private EodPlan pendingEod(List<AstAsset> assets, LocalDateTime now) {
+        java.time.Instant nowInstant = now.atZone(ZoneId.systemDefault()).toInstant();
+        LocalDate candidate = null;
         for (AstAsset asset : assets) {
             var boundary = financialDayService.latestSettlement(
                     asset.getMarketCode(), asset.getClassCode(), now).orElse(null);
-            if (boundary != null && (latest == null || boundary.capturedAt().isAfter(latest))) {
-                latest = boundary.capturedAt();
+            if (boundary != null && (candidate == null || boundary.businessDate().isAfter(candidate))) {
+                candidate = boundary.businessDate();
             }
         }
-        if (latest == null || latest.isAfter(now)) {
+        if (candidate == null) {
             return null;
         }
-        return latest;
+        java.time.Instant cutoff = null;
+        for (AstAsset asset : assets) {
+            var boundary = financialDayService.settlementForBusinessDate(
+                    asset.getMarketCode(), asset.getClassCode(), candidate).orElse(null);
+            if (boundary != null) {
+                java.time.Instant instant = boundary.instant();
+                if (cutoff == null || instant.isAfter(cutoff)) {
+                    cutoff = instant;
+                }
+            }
+        }
+        if (cutoff == null || cutoff.isAfter(nowInstant)) {
+            return null;
+        }
+        return new EodPlan(LocalDateTime.ofInstant(cutoff, ZoneId.systemDefault()), candidate);
+    }
+
+    record EodPlan(LocalDateTime capturedAt, LocalDate businessDate) {
     }
 
     private boolean hasEod(List<AstAsset> assets, java.time.LocalDate businessDate) {
@@ -301,13 +348,14 @@ public class HourlyValuationWorker {
                 .eq("is_current", 1).eq("is_eod", 1).eq("cur_eod_date", businessDate)) > 0;
     }
 
-    private void markEod(LocalDateTime capturedAt) {
+    private void markEod(LocalDateTime capturedAt, LocalDate businessDate) {
         ValValuationSnapshot latest = valuationMapper.selectOne(new QueryWrapper<ValValuationSnapshot>()
                 .eq("is_current", 1).eq("captured_at", capturedAt)
                 .orderByDesc("id").last("LIMIT 1"));
         if (latest != null) {
             latest.setIsEod(1);
-            latest.setCurEodDate(latest.getBusinessDate());
+            // 跨零点市场的快照可能已进入下一自然日，但 EOD 必须标记给待结算财务日。
+            latest.setCurEodDate(businessDate);
             valuationMapper.updateById(latest);
         }
     }

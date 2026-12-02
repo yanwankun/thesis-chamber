@@ -103,20 +103,23 @@ const groups = [
     items: [
       { path: '/overview', title: '总览' },
       { path: '/assets', title: '持仓' },
-      { path: '/catalog', title: '资产目录' }
-    ]
-  },
-  {
-    label: '分析',
-    items: [
-      { path: '/returns', title: '收益' },
       { path: '/trades', title: '流水' },
       { path: '/cash', title: '现金' }
     ]
   },
   {
+    label: '分析',
+    items: [
+      { path: '/analysis', title: '分析' },
+      { path: '/returns', title: '收益明细' }
+    ]
+  },
+  {
     label: '我的',
-    items: [{ path: '/favorites', title: '我的收藏' }]
+    items: [
+      { path: '/catalog', title: '资产目录' },
+      { path: '/favorites', title: '我的收藏' }
+    ]
   }
 ];
 const adminGroups = [
@@ -140,7 +143,16 @@ const adminGroups = [
   }
 ];
 const visibleGroups = computed(() => authState.user?.role === 'ADMIN' ? adminGroups : groups);
-const currentPath = computed(() => route.fullPath);
+// K 线是详情页；按来源路由高亮入口菜单，避免从资产目录进入后侧边栏失去选中态。
+const currentPath = computed(() => {
+  if (route.name === 'market') {
+    const source = String(route.query.source ?? '');
+    return ['/overview', '/assets', '/returns', '/catalog', '/favorites'].includes(`/${source}`)
+      ? `/${source}`
+      : route.fullPath;
+  }
+  return route.fullPath;
+});
 
 const valuation = computed(() => {
   const raw = toRecord(status.value?.valuation);

@@ -226,12 +226,17 @@ public class ValuationSnapshotService {
             List<ValHoldingSnapshot> previousHoldings = holdingMapper.selectList(new QueryWrapper<ValHoldingSnapshot>()
                     .eq("user_id", userId).eq("is_current", 1).eq("captured_at", previous.getCapturedAt()));
             LedgerCalculationService.ReplayResult previousState = replayUntil(events, accounts, previous.getCapturedAt());
-            BigDecimal beginAsset = totalAssetCny(previousHoldings, previousState, accounts, fx);
+            // 045：后补事件（traded_at 早于既有快照）会让「存量持仓 + 最新重放」错位——
+            // 现金按最新重放已扣减、持仓却没有对应行，begin 被低估、dailyPnl 虚增。
+            // 因此 begin 按重放状态同源计算：持仓按 stored 价估值，取不到历史价时回退存量口径。
+            List<ValHoldingSnapshot> consistentBegin = replayConsistentBeginHoldings(assets, previousHoldings,
+                    previousState, previous.getCapturedAt(), fx);
+            BigDecimal beginAsset = totalAssetCny(consistentBegin, previousState, accounts, fx);
             BigDecimal endAsset = totalAssetCny(holdings, state, accounts, fx);
             var flows = externalFlowsBetween(events, accounts, previous.getCapturedAt(), capturedAt, fx);
             BigDecimal pathA = endAsset.subtract(beginAsset).subtract(flows.externalNetCny());
             BigDecimal pathB = attribution(events, accounts, previous.getCapturedAt(), capturedAt,
-                    previousHoldings, holdings, previousState, state, beginAsset, endAsset, flows, fx);
+                    consistentBegin, holdings, previousState, state, beginAsset, endAsset, flows, fx);
             valuation.setDailyPnl(pathA);
             valuation.setDailyPnlRate(beginAsset.signum() == 0 ? null
                     : pathA.divide(beginAsset, new MathContext(36, RoundingMode.HALF_UP)).setScale(6, RoundingMode.HALF_UP));
@@ -325,6 +330,48 @@ public class ValuationSnapshotService {
         List<LedgerCalculationService.LedgerEvent> bounded = events.stream()
                 .filter(item -> !item.occurredAt().isAfter(at)).toList();
         return new LedgerCalculationService().replay(bounded, openings, opened, Map.of());
+    }
+
+    /**
+     * begin 资产按重放状态同源计算：持仓取 previous 时点的重放仓位并用 stored 价估值，
+     * 现金直接取重放余额。这样后补事件不会造成「现金已扣、持仓未加」的口径错位。
+     * 任一标的历史价缺失时回退「存量持仓 + 重放现金」旧口径，不阻塞估值发布。
+     */
+    /**
+     * begin 持仓按重放状态同源构建：previous 时点的重放仓位 + stored 价估值。
+     * 后补事件（traded_at 早于既有快照）不再造成「现金已扣、持仓未加」的口径错位；
+     * 任一标的历史价缺失时回退存量持仓口径，不阻塞估值发布。
+     */
+    private List<ValHoldingSnapshot> replayConsistentBeginHoldings(List<AstAsset> assets,
+                                                                   List<ValHoldingSnapshot> storedHoldings,
+                                                                   LedgerCalculationService.ReplayResult previousState,
+                                                                   LocalDateTime capturedAt,
+                                                                   Map<String, BigDecimal> fx) {
+        try {
+            Map<Long, AstAsset> assetById = new HashMap<>();
+            for (AstAsset asset : assets) {
+                if (asset.getId() != null) assetById.put(asset.getId(), asset);
+            }
+            List<ValHoldingSnapshot> result = new ArrayList<>();
+            for (var entry : previousState.assets().entrySet()) {
+                AstAsset asset = assetById.get(entry.getKey());
+                BigDecimal qty = entry.getValue() == null ? BigDecimal.ZERO : entry.getValue().quantity;
+                if (asset == null || qty.signum() == 0) continue;
+                PriceService.ResolvedPrice price = resolveStored(asset, capturedAt);
+                BigDecimal rate = fx.getOrDefault(asset.getCurrency().toUpperCase(), BigDecimal.ONE);
+                ValHoldingSnapshot row = new ValHoldingSnapshot();
+                row.setAssetId(entry.getKey());
+                row.setQuantity(qty);
+                row.setPrice(price.price());
+                row.setPriceCurrency(asset.getCurrency());
+                row.setFxRate(rate);
+                row.setMarketValue(scale(qty.multiply(price.price()).multiply(rate)));
+                result.add(row);
+            }
+            return result;
+        } catch (BizException | java.util.NoSuchElementException missingPrice) {
+            return storedHoldings;
+        }
     }
 
     private BigDecimal totalAssetCny(List<ValHoldingSnapshot> holdings,

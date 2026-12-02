@@ -53,7 +53,7 @@ public class ValuationAdminService {
                                  MarketDataSourceConfigService dataSourceService,
                                  JdbcTemplate jdbcTemplate,
                                  ObjectMapper objectMapper,
-                                 @Value("${market.valuation.hourly-cron:0 0 * * * *}") String valuationCron) {
+                                 @Value("${market.valuation.hourly-cron:0 12 * * * *}") String valuationCron) {
         this.configMapper = configMapper;
         this.healthMapper = healthMapper;
         this.valuationWorker = valuationWorker;

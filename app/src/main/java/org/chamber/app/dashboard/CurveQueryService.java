@@ -306,7 +306,11 @@ public class CurveQueryService {
         List<Map<String, Object>> points = new ArrayList<>();
         for (var bucketStart : buckets(start, end, bucket)) {
             var bucketEnd = bucketEnd(bucketStart, bucket);
-            // 账户生效前保留 0 基线；前端对非负余额固定 Y 轴下界为 0，避免出现负数刻度。
+            // 账户生效前没有余额口径，返回 null；前端聚焦到首个有效点，避免长期 0 基线拉宽视窗。
+            if (bucketEnd.isBefore(account.getOpenedAt())) {
+                points.add(point(bucketStart, null, null, null, null, false, null, null));
+                continue;
+            }
             List<LedgerCalculationService.LedgerEvent> bounded = events.stream()
                     .filter(event -> !event.occurredAt().isAfter(bucketEnd)).toList();
             var state = calculator.replay(bounded, opening, opened, Map.of());
@@ -462,5 +466,3 @@ public class CurveQueryService {
 
     private BigDecimal orZero(BigDecimal value) { return value == null ? BigDecimal.ZERO : value; }
 }
-
-

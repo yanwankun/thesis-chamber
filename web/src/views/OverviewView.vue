@@ -31,7 +31,7 @@
         </div>
         <div v-else class="metric-value num">—</div>
       </section>
-      <MetricCard class="metric-card" label="当日盈亏（CNY）" :value="summary.dailyPnl" :formatter="value => formatMoney(value)" />
+      <MetricCard class="metric-card" :label="pnlBucket.provisional === true ? '当日盈亏（进行中）' : '当日盈亏（CNY）'" :value="dayPnl" :formatter="value => formatMoney(value)" />
       <MetricCard class="metric-card" label="持仓盈亏（CNY）" :value="summary.holdingPnl" :formatter="value => formatMoney(value)" />
       <MetricCard class="metric-card" label="运行状态" :value="runStatus">
         <template #hint>
@@ -111,46 +111,15 @@
               @click="setGranularity(option.value)"
             >{{ option.label }}</button>
           </div>
-          <div v-if="chartAssetId > 0" class="control-seg" role="group" aria-label="单标的图型">
-            <button
-              v-for="option in metricOptions"
-              :key="option.value"
-              type="button"
-              :aria-pressed="chartMetric === option.value ? 'true' : 'false'"
-              @click="chartMetric = option.value"
-            >{{ option.label }}</button>
-          </div>
         </div>
       </div>
-      <div v-if="!loading && !chartErrorMessage && chartAssetId > 0 && chartMetric === 'BOTH' && !showCandlestick && curveCoverage.valid >= 3" class="chart-data-note" role="status">
-        <span>价格记录不足，当前显示持仓市值</span>
-      </div>
-      <div v-else-if="!loading && !showCandlestick && !showSparsePrice && curveCoverage.total" class="chart-data-note" role="status">
+      <div v-if="!loading && curveCoverage.total" class="chart-data-note" role="status">
         <span>{{ curveCoverage.valid }} / {{ curveCoverage.total }} 个时点有估值</span>
         <span v-if="curveCoverage.valid < curveCoverage.total">缺失时段以虚线延续</span>
       </div>
       <div v-if="loading" class="chart-loading" role="status">正在加载走势…</div>
       <div v-else-if="chartErrorMessage" class="chart-loading chart-error" role="alert">{{ chartErrorMessage }}</div>
-      <div v-else-if="showSparsePrice" class="sparse-state" role="status">
-        <div class="sparse-intro">
-          <span class="sparse-eyebrow">价格记录</span>
-          <h4>{{ priceSamples.length ? `当前只有 ${priceSamples.length} 根 K 线` : '所选区间暂无 K 线' }}</h4>
-          <p>少量价格记录按时点列出；扩大区间或切换粒度可查看更多记录。</p>
-          <div class="sparse-actions">
-            <button v-if="range !== 'ALL'" type="button" @click="setRange('ALL')">查看更长时间</button>
-            <button v-if="granularity !== 'DAY'" type="button" @click="setGranularity('DAY')">按日查看</button>
-            <button v-if="curveCoverage.valid" type="button" @click="chartMetric = 'MV'">查看持仓市值</button>
-          </div>
-        </div>
-        <div v-if="priceSamples.length" class="sparse-samples">
-          <div v-for="sample in priceSamples" :key="String(sample.bucketStart)" class="sparse-sample">
-            <span>{{ formatDateTime(sample.bucketStart) }}</span>
-            <strong class="num">{{ formatMoney(sample.close) }}</strong>
-            <small>{{ selectedAsset?.currency ?? '报价币种' }} · 收盘价</small>
-          </div>
-        </div>
-      </div>
-      <div v-else-if="!showCandlestick && curveCoverage.valid < 3" class="sparse-state" role="status">
+      <div v-else-if="curveCoverage.valid < 3" class="sparse-state" role="status">
         <div class="sparse-intro">
           <span class="sparse-eyebrow">估值记录</span>
           <h4>{{ curveCoverage.valid ? `当前只有 ${curveCoverage.valid} 个有效时点` : '所选区间暂无估值记录' }}</h4>
@@ -168,15 +137,6 @@
           </div>
         </div>
       </div>
-      <CandlestickChart
-        v-else-if="showCandlestick"
-        :points="klineBars"
-        :secondary-points="chartMetric === 'BOTH' ? curvePoints : []"
-        secondary-y-key="value"
-        :operations="chartOperations"
-        @operation="openOperation"
-        @bar="openOperation"
-      />
       <LineChart
         v-else
         :points="curvePoints"
@@ -186,8 +146,8 @@
         @operation="openOperation"
         @calibration="openCalibration"
       />
-      <div v-if="!loading && !chartErrorMessage && !showSparsePrice && (curveCoverage.valid >= 3 || showCandlestick)" class="chart-help">
-        {{ showCandlestick && klineBars.length <= 20 ? '悬停查看明细' : '滚轮缩放 · 拖动平移 · 双击复位' }}
+      <div v-if="!loading && !chartErrorMessage && curveCoverage.valid >= 3" class="chart-help">
+        滚轮缩放 · 拖动平移 · 双击复位
       </div>
     </section>
 
@@ -216,7 +176,15 @@
       </div>
 
       <div class="card">
-        <div class="card-title"><h3>当日盈亏拆解</h3><span class="small muted">{{ formatDateTime(pnlBucket.bucketStart) }}</span></div>
+        <div class="card-title">
+          <h3>当日盈亏拆解</h3>
+          <span class="small muted">
+            <template v-if="pnlBucket.provisional === true">
+              昨日收盘 → {{ formatDateTime(summary.asOf) }} · 进行中
+            </template>
+            <template v-else>财务日 {{ formatDate(pnlBucket.bucketStart) }} · 已日结</template>
+          </span>
+        </div>
         <div class="table-scroll">
           <table class="data">
             <thead><tr><th>标的</th><th>期初市值</th><th>期末市值</th><th>买入</th><th>卖出</th><th>汇兑</th><th>盈亏</th></tr></thead>
@@ -236,25 +204,60 @@
         </div>
         <div class="pager">
           <span>服务端分项合计 {{ formatMoney(pnlBucket.sumItemsPnl) }} · 区间盈亏 {{ formatMoney(pnlBucket.periodPnl) }}</span>
-          <span>{{ pnlBucket.passed === true ? '口径通过' : '口径不通过' }}</span>
+          <span>
+            {{ pnlBucket.passed === true ? '口径通过' : '口径不通过' }}
+            <span v-if="pnlBucket.provisional === true" class="provisional-badge">进行中</span>
+          </span>
         </div>
       </div>
     </section>
 
     <section class="card mb">
-      <div class="card-title"><h3>收益日历</h3><span class="small muted">按财务日落格</span></div>
+      <div class="card-title">
+        <h3>收益日历</h3>
+        <div class="calendar-legend">
+          <span><i class="legend-dot final" aria-hidden="true" />已日结</span>
+          <span><i class="legend-dot provisional" aria-hidden="true" />进行中</span>
+        </div>
+      </div>
         <div class="calendar-head">
-          <el-button size="small" @click="shiftMonth(-1)">上月</el-button>
-          <strong>{{ calendarTitle }}</strong>
-          <el-button size="small" @click="shiftMonth(1)">下月</el-button>
+          <el-button size="small" @click="shiftCalendarWindow(-35)">前 5 周</el-button>
+          <strong class="calendar-title">{{ calendarTitle }}</strong>
+          <el-button size="small" :disabled="!canCalendarNext" @click="shiftCalendarWindow(35)">后 5 周</el-button>
+        </div>
+        <div class="calendar-weekdays" aria-hidden="true">
+          <span v-for="weekday in CALENDAR_WEEKDAYS" :key="weekday">{{ weekday }}</span>
         </div>
         <div class="calendar-grid">
-          <div v-for="day in 42" :key="day" class="calendar-cell" :class="{ outside: calendarCells[day - 1]?.outside }">
-            <div class="small">{{ calendarCells[day - 1]?.label ?? '' }}</div>
-            <strong v-if="calendarCells[day - 1]?.pnl !== undefined" class="num" :class="Number(calendarCells[day - 1]?.pnl) > 0 ? 'pos' : 'neg'">
-              {{ formatMoney(calendarCells[day - 1]?.pnl) }}
+          <button
+            v-for="cell in calendarCells"
+            :key="localDate(cell.date)"
+            type="button"
+            class="calendar-cell"
+            :class="calendarCellClass(cell)"
+            :disabled="cell.pnl === undefined"
+            :title="calendarCellTitle(cell)"
+            :aria-label="calendarCellTitle(cell) + ' ' + localDate(cell.date)"
+            @click="openCalendarDay(cell)"
+          >
+            <div class="calendar-day">
+              <i
+                v-if="cell.pnl !== undefined"
+                class="status-dot"
+                :class="cell.provisional ? 'provisional' : 'final'"
+                aria-hidden="true"
+              />
+              <span class="small">{{ cell.label }}</span>
+              <span
+                v-if="cell.badge"
+                class="calendar-badge"
+                :class="{ rest: !cell.isStatutoryHoliday, holiday: cell.isStatutoryHoliday }"
+              >{{ cell.badge }}</span>
+            </div>
+            <strong v-if="cell.pnl !== undefined" class="num" :class="pnlClass(cell.pnl)">
+              {{ formatMoney(cell.pnl) }}
             </strong>
-          </div>
+          </button>
       </div>
     </section>
 
@@ -345,32 +348,34 @@
 
     <EntryDetailDialog v-model="entryDialog.visible" :source="entryDialog.source" :id="entryDialog.id" @refreshed="load" />
     <CalibrationDialog v-model="calibrationDialog" @refreshed="load" />
+    <DayPnlDetailDialog v-model="calendarDialog.visible" :date="calendarDialog.date" :provisional="calendarDialog.provisional" />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import CalibrationDialog from '../components/CalibrationDialog.vue';
+import DayPnlDetailDialog from '../components/DayPnlDetailDialog.vue';
 import EntryDetailDialog from '../components/EntryDetailDialog.vue';
-import CandlestickChart from '../components/CandlestickChart.vue';
 import LineChart from '../components/LineChart.vue';
 import MetricCard from '../components/MetricCard.vue';
-import { assetApi, dashboardApi, ledgerApi, marketApi } from '../api/endpoints';
+import { assetApi, dashboardApi, ledgerApi } from '../api/endpoints';
 import {
   errorMessage as getErrorMessage,
   formatDateTime,
+  formatDate,
   formatMoney,
   formatNumber,
   localDate,
   toArray,
   toRecord
 } from '../utils/format';
+import { getChineseCalendarMeta, type ChineseCalendarBadge } from '../utils/chineseHolidays';
 
 const range = ref('30D');
 const granularity = ref('1H');
 const chartAssetId = ref(0);
 const chartCurrency = ref('CNY');
-const chartMetric = ref<'BOTH' | 'CANDLE' | 'MV'>('BOTH');
 
 const RANGE_OPTIONS = [
   { value: '7D', label: '7 日' },
@@ -384,13 +389,7 @@ const GRANULARITY_BASE = [
   { value: '4H', label: '4 小时' },
   { value: 'DAY', label: '日终' }
 ] as const;
-const METRIC_OPTIONS = [
-  { value: 'BOTH', label: '价格 + 市值' },
-  { value: 'CANDLE', label: '仅 K 线' },
-  { value: 'MV', label: '持仓市值' }
-] as const;
 const rangeOptions = [...RANGE_OPTIONS];
-const metricOptions = [...METRIC_OPTIONS];
 
 /* 长窗口 + 小时桶会产生数千个稀疏点，只能压缩成右侧一条竖线；前端先阻止这种不可读组合。 */
 const intradayEnabled = computed(() => range.value === '7D' || range.value === '30D');
@@ -416,14 +415,31 @@ const errorMessage = ref('');
 const chartErrorMessage = ref('');
 const summary = ref<Record<string, any>>({});
 const curve = ref<Record<string, any>>({});
-const kline = ref<Record<string, any>>({});
+
 const pnlDetail = ref<Record<string, any>>({});
 const assetsResult = ref<Record<string, any>>({});
 const returnsResult = ref<Record<string, any>>({});
 const todayEntriesResult = ref<Record<string, any>>({});
 const operationsResult = ref<Record<string, any>>({});
 const calibrationDialog = ref(false);
-const calendarMonth = ref(new Date());
+const calendarDialog = reactive({ visible: false, date: '', provisional: false });
+const CALENDAR_DAYS = 35;
+const CALENDAR_WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'] as const;
+
+function calendarToday(): Date {
+  const date = new Date();
+  date.setHours(0, 0, 0, 0);
+  return date;
+}
+
+/** 固定周日开始、周六结束；默认窗口包含当前周，避免本周后续日期被裁掉。 */
+function calendarCurrentWindowEnd(): Date {
+  const date = calendarToday();
+  date.setDate(date.getDate() + (6 - date.getDay()));
+  return date;
+}
+
+const calendarWindowEnd = ref(calendarCurrentWindowEnd());
 const entryDialog = reactive<{ visible: boolean; source: string; id?: number | null }>({
   visible: false,
   source: 'TRADE',
@@ -469,13 +485,7 @@ const curvePoints = computed(() => {
   const series = toArray<Record<string, any>>(curve.value.series);
   return toArray<Record<string, any>>(series.find(item => String(item.currency) === chartCurrency.value)?.points);
 });
-const klineBars = computed(() => toArray<Record<string, any>>(kline.value.bars));
-const priceSamples = computed(() => klineBars.value.filter(bar =>
-  ['open', 'high', 'low', 'close'].every(key => bar[key] != null && Number.isFinite(Number(bar[key])))).slice(-3));
-const showCandlestick = computed(() => chartAssetId.value > 0
-  && chartMetric.value !== 'MV' && priceSamples.value.length >= 3);
-const showSparsePrice = computed(() => chartAssetId.value > 0
-  && chartMetric.value === 'CANDLE' && !showCandlestick.value);
+
 const calibrations = computed(() => toArray<Record<string, any>>(curve.value.calibrations));
 const visibleCalibrations = computed(() => calibrations.value.filter(item => item.reverted !== true));
 const chartOperations = computed(() => toArray<Record<string, any>>(toRecord(operationsResult.value).items));
@@ -504,19 +514,15 @@ const sparseSamples = computed(() => curvePoints.value.filter(item => {
   return raw !== null && raw !== undefined && raw !== '' && Number.isFinite(Number(raw));
 }).slice(-3));
 const chartSubtitle = computed(() => {
-  if (chartAssetId.value > 0) {
-    const priceLimitNote = range.value === 'ALL' && chartMetric.value !== 'MV' ? ' · 最多最近 500 根' : '';
-    if (showSparsePrice.value) return `价格 K 线${priceLimitNote}`;
-    if (chartMetric.value === 'BOTH' && !showCandlestick.value) return '价格行情不足 · 显示持仓市值';
-    if (chartMetric.value === 'MV' || !showCandlestick.value) return '持仓市值 · CNY';
-    if (chartMetric.value === 'CANDLE') return `价格 K 线${priceLimitNote}`;
-    return `价格 K 线与持仓市值${priceLimitNote}`;
-  }
+  if (chartAssetId.value > 0) return '持仓市值 · CNY';
   return '按估值时点折 CNY · 缺失时段以虚线延续';
 });
 const todayEntries = computed(() => toArray<Record<string, any>>(todayEntriesResult.value.items));
 const todaySummary = computed(() => toRecord(todayEntriesResult.value.summary));
 const pnlBucket = computed(() => toArray<Record<string, any>>(pnlDetail.value.buckets)[0] ?? {});
+/* 当日盈亏 = 当日归因口径（昨日收盘 → 最新时点，剔除出入金），与盈亏拆解卡同源；
+   summary.dailyPnl 是快照切片值（相对上一估值时点），不是当日累计，仅作降级兜底。 */
+const dayPnl = computed(() => pnlBucket.value.periodPnl ?? summary.value.dailyPnl);
 const pnlItems = computed(() => toArray<Record<string, any>>(pnlBucket.value.items));
 function pnlClass(value: unknown): string {
   const parsed = Number(value);
@@ -639,35 +645,103 @@ const runStatus = computed(() => {
   if (failed > 0) return '部分取价失败';
   return catchup === 'DONE' ? '运行正常' : '尚未估值';
 });
-const calendarTitle = computed(() => calendarMonth.value.toLocaleDateString('zh-CN', { year: 'numeric', month: 'long' }));
+const calendarStart = computed(() => {
+  const date = new Date(calendarWindowEnd.value);
+  date.setDate(date.getDate() - (CALENDAR_DAYS - 1));
+  return date;
+});
+const canCalendarNext = computed(() =>
+  localDate(calendarWindowEnd.value) < localDate(calendarCurrentWindowEnd())
+);
+const calendarTitle = computed(() => {
+  const date = calendarWindowEnd.value;
+  return date.getFullYear() + '年' + (date.getMonth() + 1) + '月';
+});
 const calendarCells = computed(() => {
-  const first = new Date(calendarMonth.value.getFullYear(), calendarMonth.value.getMonth(), 1);
-  const start = new Date(first);
-  start.setDate(1 - first.getDay());
-  const result: Array<{ label: number; outside: boolean; pnl?: unknown }> = [];
+  const start = calendarStart.value;
+  const result: Array<{
+    label: string;
+    date: Date;
+    weekend: boolean;
+    future: boolean;
+    isRestDay: boolean;
+    isStatutoryHoliday: boolean;
+    badge: ChineseCalendarBadge;
+    holidayName?: string;
+    pnl?: unknown;
+    provisional?: boolean;
+  }> = [];
   const asOf = summary.value.asOf ? localDate(new Date(String(summary.value.asOf))) : localDate();
-  const daily = new Map<string, unknown>();
+  const daily = new Map<string, Record<string, any>>();
   for (const item of toArray<Record<string, any>>(toRecord(returnsResult.value.buckets).items)) {
     const date = String(item.businessDate ?? item.bucketStart ?? '').slice(0, 10);
     if (!date || date > asOf || item.hasData !== true) continue;
-    daily.set(date, item.dailyPnl);
+    daily.set(date, item);
   }
-  for (let index = 0; index < 42; index += 1) {
+  for (let index = 0; index < CALENDAR_DAYS; index += 1) {
     const date = new Date(start);
     date.setDate(start.getDate() + index);
+    const holidayMeta = getChineseCalendarMeta(date);
     result.push({
-      label: date.getDate(),
-      outside: date.getMonth() !== first.getMonth(),
-      pnl: daily.get(localDate(date))
+      // 跨月窗口在月交界处显示 M/D，其余只显示日号，避免日期含义歧义。
+      label: index === 0 || date.getDate() === 1
+        ? (date.getMonth() + 1) + '/' + date.getDate()
+        : String(date.getDate()),
+      date: new Date(date),
+      weekend: date.getDay() === 0 || date.getDay() === 6,
+      future: date > calendarToday(),
+      isRestDay: holidayMeta.isRestDay,
+      isStatutoryHoliday: holidayMeta.isStatutoryHoliday,
+      badge: holidayMeta.badge,
+      holidayName: holidayMeta.name,
+      pnl: daily.get(localDate(date))?.dailyPnl,
+      provisional: daily.get(localDate(date))?.provisional === true
     });
   }
   return result;
 });
 
-function shiftMonth(delta: number): void {
-  const next = new Date(calendarMonth.value);
-  next.setMonth(next.getMonth() + delta);
-  calendarMonth.value = next;
+function calendarCellClass(cell: {
+  weekend: boolean;
+  future: boolean;
+  isStatutoryHoliday: boolean;
+  pnl?: unknown;
+}): Record<string, boolean> {
+  const parsed = Number(cell.pnl);
+  return {
+    weekend: cell.weekend,
+    future: cell.future,
+    'statutory-holiday': cell.isStatutoryHoliday,
+    profit: Number.isFinite(parsed) && parsed > 0,
+    loss: Number.isFinite(parsed) && parsed < 0
+  };
+}
+
+function calendarCellTitle(cell: {
+  isRestDay: boolean;
+  isStatutoryHoliday: boolean;
+  holidayName?: string;
+  pnl?: unknown;
+  provisional?: boolean;
+}): string {
+  const restText = cell.holidayName ?? (cell.isRestDay ? '休息日' : '');
+  const dataText = cell.pnl === undefined
+    ? '无收益数据'
+    : cell.provisional === true ? '进行中，点击查看明细' : '已日结，点击查看明细';
+  return [restText, dataText].filter(Boolean).join('；');
+}
+
+function openCalendarDay(cell?: { date: Date; pnl?: unknown; provisional?: boolean }): void {
+  if (!cell || cell.pnl === undefined) return;
+  calendarDialog.date = localDate(cell.date);
+  calendarDialog.provisional = cell.provisional === true;
+  calendarDialog.visible = true;
+}
+function shiftCalendarWindow(delta: number): void {
+  const next = new Date(calendarWindowEnd.value);
+  next.setDate(next.getDate() + delta);
+  const latest = calendarCurrentWindowEnd();
+  calendarWindowEnd.value = next > latest ? latest : next;
 }
 
 async function load(): Promise<void> {
@@ -678,8 +752,8 @@ async function loadOverviewData(): Promise<void> {
   const sequence = ++overviewSequence;
   errorMessage.value = '';
   const today = localDate();
-  const monthStart = localDate(new Date(calendarMonth.value.getFullYear(), calendarMonth.value.getMonth(), 1));
-  const monthEnd = localDate(new Date(calendarMonth.value.getFullYear(), calendarMonth.value.getMonth() + 1, 0));
+  const monthStart = localDate(calendarStart.value);
+  const monthEnd = localDate(calendarWindowEnd.value);
   try {
     const [summaryResult, pnlResult, assetsData, returnsData, entriesResult] = await Promise.all([
       dashboardApi.summary(),
@@ -707,7 +781,6 @@ async function loadChart(): Promise<void> {
   loading.value = true;
   chartErrorMessage.value = '';
   curve.value = {};
-  kline.value = {};
   operationsResult.value = {};
   try {
     const curveQuery = assetId > 0
@@ -718,17 +791,8 @@ async function loadChart(): Promise<void> {
           range: selectedRange,
           granularity: selectedGranularity
         };
-    const [curveResult, klineResult, operationsData] = await Promise.all([
+    const [curveResult, operationsData] = await Promise.all([
       dashboardApi.curves(curveQuery),
-      assetId > 0
-        ? marketApi.kline({
-            assetId,
-            interval: selectedGranularity === 'DAY' ? '1D' : selectedGranularity,
-            ...(selectedRange === 'ALL'
-              ? { limit: 500 }
-              : { from: `${operationsRangeStart(selectedRange)}T00:00:00` })
-          })
-        : Promise.resolve({}),
       dashboardApi.operations({
         from: operationsRangeStart(selectedRange),
         to: localDate(),
@@ -739,7 +803,6 @@ async function loadChart(): Promise<void> {
     ]);
     if (sequence !== loadSequence) return;
     curve.value = curveResult;
-    kline.value = klineResult ?? {};
     operationsResult.value = operationsData ?? {};
   } catch (error) {
     if (sequence === loadSequence) chartErrorMessage.value = getErrorMessage(error, '走势数据加载失败');
@@ -775,7 +838,7 @@ function openCalibration(): void {
   calibrationDialog.value = true;
 }
 
-watch(calendarMonth, () => {
+watch(calendarWindowEnd, () => {
   void loadOverviewData();
 });
 
@@ -1134,27 +1197,205 @@ onMounted(() => {
   gap: 10px;
   margin-bottom: 10px;
 }
+
+.calendar-title {
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.calendar-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 5px;
+  color: var(--ink-3);
+  font-size: 11px;
+  text-align: center;
+}
+
 .calendar-grid {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 6px;
 }
+
 .calendar-cell {
-  min-height: 58px;
+  position: relative;
+  width: 100%;
+  min-height: 64px;
   padding: 6px 8px;
   border: 1px solid var(--rule);
   border-radius: var(--r);
   background: #fff;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
-.calendar-cell.outside {
+
+.calendar-cell.weekend {
+  background: #dce9f8;
+  border-color: #b5cbe4;
+  color: #456b88;
+}
+
+.calendar-cell.future {
   color: var(--ink-3);
   background: var(--wash);
 }
+
+/* 工作日无数据灰色；周末无数据蓝色；法定节假日无数据红色。 */
+.calendar-cell:disabled {
+  color: var(--ink-3);
+  cursor: default;
+  background: #e5e7e0;
+  border-color: #d3d5cb;
+}
+
+.calendar-cell.weekend,
+.calendar-cell.weekend:disabled {
+  background: #dce9f8;
+  border-color: #b5cbe4;
+  color: #456b88;
+}
+
+.calendar-cell.statutory-holiday,
+.calendar-cell.statutory-holiday:disabled {
+  background: #fbdedb;
+  border-color: #e2aca6;
+  color: #a32d2d;
+}
+
+.calendar-badge {
+  margin-left: auto;
+  width: 17px;
+  height: 17px;
+  border: 1px solid #a9c4de;
+  border-radius: 5px;
+  background: #f2f8ff;
+  color: #3c637f;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 15px;
+  text-align: center;
+  flex: none;
+}
+
+.calendar-badge.rest {
+  border-color: #a9c4de;
+  background: #f2f8ff;
+  color: #3c637f;
+}
+
+.calendar-badge.holiday {
+  border-color: #d98a83;
+  background: #c4473c;
+  color: #fff;
+}
+
+.calendar-cell.profit {
+  background: #e3f2e9;
+  border-color: #86b79a;
+}
+
+.calendar-cell.loss {
+  background: #fbe7e7;
+  border-color: #d59b9b;
+}
+
+.calendar-cell:not(.profit):not(.loss):not(:disabled):hover,
+.calendar-cell:not(.profit):not(.loss):not(:disabled):focus-visible {
+  border-color: var(--ink-3);
+  background: #f7f8f2;
+}
+
+.calendar-cell.weekend:not(.profit):not(.loss):not(:disabled):hover,
+.calendar-cell.weekend:not(.profit):not(.loss):not(:disabled):focus-visible {
+  background: #cbdff4;
+}
+
+.calendar-cell.statutory-holiday:not(.profit):not(.loss):not(:disabled):hover,
+.calendar-cell.statutory-holiday:not(.profit):not(.loss):not(:disabled):focus-visible {
+  background: #f7cecb;
+}
+
+.calendar-cell.profit:not(:disabled):hover,
+.calendar-cell.profit:not(:disabled):focus-visible {
+  background: #d8ecdf;
+}
+
+.calendar-cell.loss:not(:disabled):hover,
+.calendar-cell.loss:not(:disabled):focus-visible {
+  background: #f7dddd;
+}
+
+.calendar-cell:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+
+.calendar-day {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .calendar-cell strong {
   display: block;
   margin-top: 4px;
   font-size: 12px;
   line-height: 1.2;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.status-dot.final {
+  background: #3c637f;
+}
+
+.status-dot.provisional {
+  background: #b45309;
+}
+
+.calendar-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--ink-3);
+  font-size: 12px;
+  white-space: nowrap;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.calendar-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.legend-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.legend-dot.final {
+  background: #3c637f;
+}
+.legend-dot.provisional {
+  background: #b45309;
+}
+.provisional-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #fff7e6;
+  color: #976206;
+  font-size: 11px;
 }
 /* 持仓分布 · 头部操作 */
 .dist-head { display: flex; align-items: center; gap: 10px; flex: none; }

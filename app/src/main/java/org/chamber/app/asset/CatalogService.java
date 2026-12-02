@@ -9,6 +9,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.LocalDateTime;
 import java.util.Set;
 import org.chamber.app.asset.dto.CatalogResponse;
 import org.chamber.app.asset.dto.DictionaryViewResponse;
@@ -16,6 +19,7 @@ import org.chamber.app.market.MktInstrument;
 import org.chamber.app.market.MktInstrumentMapper;
 import org.chamber.app.market.MktMarket;
 import org.chamber.app.market.MktMarketMapper;
+import org.chamber.app.market.PriceService;
 import org.chamber.app.market.SysAssetClass;
 import org.chamber.app.market.SysAssetClassMapper;
 import org.chamber.app.market.TradingSessionRegistry;
@@ -30,17 +34,20 @@ public class CatalogService {
     private final MktMarketMapper marketMapper;
     private final SysAssetClassMapper classMapper;
     private final AstAssetMapper assetMapper;
+    private final PriceService priceService;
     private final TradingSessionRegistry sessions;
 
     public CatalogService(MktInstrumentMapper instrumentMapper,
                           MktMarketMapper marketMapper,
                           SysAssetClassMapper classMapper,
                           AstAssetMapper assetMapper,
+                          PriceService priceService,
                           TradingSessionRegistry sessions) {
         this.instrumentMapper = instrumentMapper;
         this.marketMapper = marketMapper;
         this.classMapper = classMapper;
         this.assetMapper = assetMapper;
+        this.priceService = priceService;
         this.sessions = sessions;
     }
 
@@ -141,7 +148,10 @@ public class CatalogService {
         long preview = scoped.stream().filter(row -> "PREVIEW".equals(row.item().state())).count();
         int from = Math.min((pageNo - 1) * pageSize, filtered.size());
         int to = Math.min(from + pageSize, filtered.size());
-        List<CatalogResponse.CatalogItem> items = filtered.subList(from, to).stream().map(Row::item).toList();
+        List<CatalogResponse.CatalogItem> items = filtered.subList(from, to).stream()
+                .map(Row::item)
+                .map(this::withLatestPrice)
+                .toList();
         return new CatalogResponse(dictionaryTypes(), items, filtered.size(),
                 new CatalogResponse.CatalogCounts(inUse, available, preview, scoped.size()));
     }
@@ -169,7 +179,35 @@ public class CatalogService {
                 icon(assetType, market.getMarketCode()), currency, unit, provider, state,
                 asset == null ? null : asset.getId(), asset == null ? null : asset.getQuantity().toPlainString(),
                 asset == null ? null : asset.getFeedStatus(), priceScale, catalogMiss,
-                fromInstrument ? instrument.getNote() : "目录行缺失，展示回退值");
+                fromInstrument ? instrument.getNote() : "目录行缺失，展示回退值",
+                null, null, null, null);
+    }
+
+    /** 只对当前页补最近有效价；allowFetch=false，缺价不阻塞目录，也不会触发外部取价。 */
+    private CatalogResponse.CatalogItem withLatestPrice(CatalogResponse.CatalogItem item) {
+        boolean sessionOpen = sessions.resolve(
+                item.marketCode(), item.assetType(), LocalDateTime.now()).open();
+        String lastPrice = null;
+        String priceAt = null;
+        Boolean priceStale = null;
+        try {
+            PriceService.ResolvedPrice price = priceService.resolve(
+                    item.marketCode(), item.assetType(), item.symbol(),
+                    item.currency(), LocalDateTime.now(), false);
+            int scale = item.priceScale() == null ? 2 : item.priceScale();
+            lastPrice = price.price().setScale(scale, RoundingMode.HALF_UP).toPlainString();
+            priceAt = price.capturedAt() == null ? null : price.capturedAt().toString();
+            priceStale = price.stale();
+        } catch (BizException missing) {
+            // 保持 null，前端显示 —；交易时段状态仍返回。
+        }
+        return new CatalogResponse.CatalogItem(
+                item.marketCode(), item.marketName(), item.symbol(), item.name(),
+                item.assetType(), item.displayType(), item.icon(), item.currency(),
+                item.unit(), item.provider(), item.state(), item.assetId(),
+                item.quantity(), item.feedStatus(), item.priceScale(),
+                item.catalogMiss(), item.note(),
+                lastPrice, priceAt, priceStale, sessionOpen);
     }
 
     private CatalogResponse.CatalogMarket toDictionaryMarket(SysAssetClass assetClass, MktMarket market) {

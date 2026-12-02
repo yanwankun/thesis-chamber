@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -503,7 +504,9 @@ public class LedgerPublishService {
         if (publishedEod == null) {
             return;
         }
-        boolean sameBoundary = newBoundary.capturedAt().equals(publishedEod.getCapturedAt())
+        // capturedAt 存的是服务端时区本地时间，newBoundary 是市场时区本地时间；必须按绝对时刻比较。
+        boolean sameBoundary = newBoundary.instant().equals(publishedEod.getCapturedAt()
+                .atZone(ZoneId.systemDefault()).toInstant())
                 && newBoundary.businessDate().equals(publishedEod.getBusinessDate());
         if (!sameBoundary) {
             throw new BizException(BizCode.FINANCIAL_DAY_CHANGED,
@@ -532,7 +535,7 @@ public class LedgerPublishService {
                 .map(asset -> financialDayService.settlementAtOrAfter(
                         asset.getMarketCode(), asset.getClassCode(), eventAt).orElse(null))
                 .filter(item -> item != null && candidate.businessDate().equals(item.businessDate()))
-                .max(java.util.Comparator.comparing(FinancialDayService.FinancialBoundary::capturedAt))
+                .max(java.util.Comparator.comparing(FinancialDayService.FinancialBoundary::instant))
                 .orElse(candidate);
     }
 

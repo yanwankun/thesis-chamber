@@ -44,6 +44,8 @@ a { color: inherit; text-decoration: none; }
 .grow { flex: 1 1 auto; min-width: 0; }
 
 .page {
+  /* 宽屏限制内容宽度；不使用水平居中，页面内容保持靠左。 */
+  max-width: 1480px;
   padding: 20px 22px 40px;
 }
 .page-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
@@ -102,7 +104,7 @@ table.data tr.pre td:first-child { border-left: 2px solid #d9c9a8; padding-left:
 }
 .tag.buy { color: var(--up); }
 .tag.sell, .tag.withdraw { color: var(--down); }
-.tag.deposit { color: var(--in); }
+.tag.deposit, .tag.opening { color: var(--in); }
 .tag.reverse { color: var(--out); }
 .tag.pending { color: var(--in); }
 .tag.disabled, .tag.void, .tag.rejected { color: var(--rev); }
@@ -111,7 +113,10 @@ table.data tr.pre td:first-child { border-left: 2px solid #d9c9a8; padding-left:
 .empty { padding: 26px; text-align: center; color: var(--ink-3); }
 .error-text { color: var(--up); }
 .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
-.filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.filters { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+.filters > .el-input { width: 240px; max-width: 100%; }
+.filters > .el-select { width: 180px; max-width: 100%; }
+.filters > .el-button { flex: 0 0 auto; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
 
 .chart-box { width: 100%; height: 300px; }
@@ -130,4 +135,3 @@ table.data tr.pre td:first-child { border-left: 2px solid #d9c9a8; padding-left:
   display: inline-flex;
   min-width: 0;
 }
-

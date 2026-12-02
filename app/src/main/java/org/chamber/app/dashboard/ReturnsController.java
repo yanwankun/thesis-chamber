@@ -23,8 +23,9 @@ public class ReturnsController {
                                        @RequestParam(defaultValue = "DAY") String granularity,
                                        @RequestParam(required = false) Long assetId,
                                        @RequestParam(defaultValue = "1") int pageNo,
-                                       @RequestParam(defaultValue = "20") int pageSize) {
-        return ok(returnsQueryService.summary(from, to, granularity, assetId, pageNo, pageSize));
+                                       @RequestParam(defaultValue = "20") int pageSize,
+                                       @RequestParam(defaultValue = "ASC") String order) {
+        return ok(returnsQueryService.summary(from, to, granularity, assetId, pageNo, pageSize, order));
     }
 
     @GetMapping("/returns/attribution")
@@ -33,8 +34,9 @@ public class ReturnsController {
                                            @RequestParam LocalDate to,
                                            @RequestParam(defaultValue = "DAY") String granularity,
                                            @RequestParam(required = false) Long assetId,
-                                           @RequestParam(defaultValue = "50") int topN) {
-        return ok(returnsQueryService.attribution(from, to, granularity, assetId, topN));
+                                           @RequestParam(defaultValue = "50") int topN,
+                                           @RequestParam(defaultValue = "ASC") String order) {
+        return ok(returnsQueryService.attribution(from, to, granularity, assetId, topN, order));
     }
 
     @GetMapping("/returns/asset-summary")

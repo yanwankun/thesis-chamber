@@ -16,5 +16,7 @@ public record CatalogResponse(List<CatalogType> types, List<CatalogItem> items,
                               String assetType, String displayType, String icon, String currency,
                               String unit, String provider, String state, Long assetId,
                               String quantity, String feedStatus, Integer priceScale,
-                              boolean catalogMiss, String note) {}
+                              boolean catalogMiss, String note,
+                              String lastPrice, String priceAt, Boolean priceStale,
+                              Boolean sessionOpen) {}
 }
