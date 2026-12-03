@@ -497,22 +497,26 @@ public class LedgerPublishService {
         if (newBoundary == null) {
             return;
         }
+        // cur_eod_date 才是被结算的财务日；business_date 是快照生成时点所属的财务日，
+        // 跨零点市场会把上一日 EOD 落在下一自然日，不能用它查已发布边界。
         ValValuationSnapshot publishedEod = valuationMapper.selectOne(new QueryWrapper<ValValuationSnapshot>()
                 .eq("user_id", userId).eq("is_current", 1).eq("is_eod", 1)
-                .eq("business_date", newBoundary.businessDate())
+                .eq("cur_eod_date", newBoundary.businessDate())
                 .orderByDesc("captured_at").last("LIMIT 1"));
         if (publishedEod == null) {
             return;
         }
+        LocalDate publishedDate = publishedEod.getCurEodDate() == null
+                ? publishedEod.getBusinessDate() : publishedEod.getCurEodDate();
         // capturedAt 存的是服务端时区本地时间，newBoundary 是市场时区本地时间；必须按绝对时刻比较。
         boolean sameBoundary = newBoundary.instant().equals(publishedEod.getCapturedAt()
                 .atZone(ZoneId.systemDefault()).toInstant())
-                && newBoundary.businessDate().equals(publishedEod.getBusinessDate());
+                && newBoundary.businessDate().equals(publishedDate);
         if (!sameBoundary) {
             throw new BizException(BizCode.FINANCIAL_DAY_CHANGED,
                     "已确定财务日截止点不可改变", Map.of(
                             "publishedAt", publishedEod.getCapturedAt(),
-                            "publishedDate", publishedEod.getBusinessDate(),
+                            "publishedDate", publishedDate,
                             "newAt", newBoundary.capturedAt(),
                             "newDate", newBoundary.businessDate()));
         }

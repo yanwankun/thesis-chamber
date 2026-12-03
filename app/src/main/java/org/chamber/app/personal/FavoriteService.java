@@ -2,6 +2,8 @@ package org.chamber.app.personal;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import org.chamber.app.asset.AstAssetMapper;
+import org.chamber.app.market.MktKline;
+import org.chamber.app.market.MktKlineMapper;
 import org.chamber.app.market.MktMarketMapper;
 import org.chamber.app.market.PriceService;
 import org.chamber.app.personal.dto.FavoriteDetailResponse;
@@ -18,6 +20,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -39,17 +42,20 @@ public class FavoriteService {
     private final MktMarketMapper marketMapper;
     private final JdbcTemplate jdbcTemplate;
     private final PriceService priceService;
+    private final MktKlineMapper klineMapper;
 
     public FavoriteService(UsrFavoriteListMapper listMapper,
                            UsrFavoriteItemMapper itemMapper,
                            MktMarketMapper marketMapper,
                            JdbcTemplate jdbcTemplate,
-                           PriceService priceService) {
+                           PriceService priceService,
+                           MktKlineMapper klineMapper) {
         this.listMapper = listMapper;
         this.itemMapper = itemMapper;
         this.marketMapper = marketMapper;
         this.jdbcTemplate = jdbcTemplate;
         this.priceService = priceService;
+        this.klineMapper = klineMapper;
     }
 
     public FavoriteListResponse list() {
@@ -282,27 +288,62 @@ public class FavoriteService {
         String state = asset != null ? "IN_USE" : instrument == null ? null : instrument.state();
         boolean resolved = asset != null || instrument != null;
         String lastPrice = null;
+        String prevClose = null;
+        String prevCloseAt = null;
+        String priceChangeRate = null;
         String quantity = null;
         if (asset != null) {
-            lastPrice = latestPrice(row, asset);
+            BigDecimal latest = latestPriceValue(row, asset);
+            if (latest != null) {
+                lastPrice = latest.setScale(6, RoundingMode.HALF_UP).toPlainString();
+            }
             quantity = asset.quantity() == null ? null
                     : asset.quantity().setScale(6, RoundingMode.HALF_UP).toPlainString();
+            MktKline previousDay = previousDailyClose(row, asset);
+            if (previousDay != null) {
+                prevClose = previousDay.getClose().setScale(6, RoundingMode.HALF_UP).toPlainString();
+                prevCloseAt = previousDay.getBucketStart().toString();
+                if (latest != null && previousDay.getClose().signum() > 0) {
+                    priceChangeRate = latest.subtract(previousDay.getClose())
+                            .divide(previousDay.getClose(), 6, RoundingMode.HALF_UP)
+                            .movePointRight(2)
+                            .setScale(2, RoundingMode.HALF_UP)
+                            .toPlainString();
+                }
+            }
         }
         return new FavoriteDetailResponse.Item(row.getId(), row.getMarketCode(), assetType,
                 row.getSymbol(), asset == null ? null : asset.id(), name, unit, currency,
                 provider, state, resolved, instrument == null, row.getSortNo(),
-                lastPrice, quantity);
+                lastPrice, prevClose, prevCloseAt, priceChangeRate, quantity);
     }
 
     /** 账本最新价：复用 PriceService 本地快照解析；缺价返回 null，不阻断列表。 */
-    private String latestPrice(UsrFavoriteItem row, AssetRef asset) {
+    private BigDecimal latestPriceValue(UsrFavoriteItem row, AssetRef asset) {
         try {
             PriceService.ResolvedPrice price = priceService.resolve(row.getMarketCode(),
                     asset.classCode(), row.getSymbol(), asset.currency(), LocalDateTime.now(), false);
-            return price.price().setScale(6, RoundingMode.HALF_UP).toPlainString();
+            return price.price();
         } catch (BizException missing) {
             return null;
         }
+    }
+
+    /**
+     * 涨跌幅基准：取今天之前的最近已收盘 1D K 线 close，与目录页口径一致。
+     * 股票节假日自动回溯上一交易日；缺失返回 null，前端显示 —。
+     */
+    private MktKline previousDailyClose(UsrFavoriteItem row, AssetRef asset) {
+        LocalDateTime upper = LocalDate.now().atStartOfDay();
+        return klineMapper.selectOne(new QueryWrapper<MktKline>()
+                .eq("market_code", row.getMarketCode())
+                .eq("symbol", row.getSymbol())
+                .eq("interval_code", "1D")
+                .eq("currency", asset.currency())
+                .eq("closed", 1)
+                .lt("bucket_start", upper)
+                .orderByDesc("bucket_start")
+                .last("LIMIT 1"));
     }
 
     private FavoriteListResponse.Group toGroup(UsrFavoriteList row, long count) {
@@ -330,3 +371,5 @@ public class FavoriteService {
     private record InstrumentRef(String assetType, String name, String currency,
                                  String unit, String provider, String state) {}
 }
+
+

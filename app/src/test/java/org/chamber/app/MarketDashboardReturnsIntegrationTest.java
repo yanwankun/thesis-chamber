@@ -173,6 +173,24 @@ class MarketDashboardReturnsIntegrationTest {
     }
 
     @Test
+    void dashboardDailyPnlAccumulatesSinceLastEodInsteadOfLatestSlice() {
+        LocalDateTime eod = LocalDateTime.now().withNano(0).minusDays(1)
+                .withHour(8).withMinute(0).withSecond(0);
+        jdbc.update("""
+                INSERT INTO val_valuation_snapshot (user_id, captured_at, business_date, cur_eod_date, batch_id,
+                    attempt_no, is_current, is_eod, cost_ms, expected_count, valued_count, daily_pnl,
+                    fx_rates_cny, net_cash_flow, reconcile_status)
+                VALUES (?, ?, ?, ?, 0, 0, 1, 1, 10, 1, 1, 2.00, '{"CNY":{"rate":1}}', 0, 'PASS')
+                """, USER_ID, eod, eod.toLocalDate(), eod.toLocalDate().minusDays(1));
+        insertValuation(eod.plusHours(1), "3.00", "0");
+        insertValuation(eod.plusHours(2), "4.00", "0");
+        insertHolding(eod.plusHours(2), assetId, "100", "10", "1000");
+
+        var summary = dashboardService.summary();
+        assertThat(summary.get("dailyPnl")).isEqualTo("7.00");
+    }
+
+    @Test
     void returnsSummaryDoesNotGenerateBucketsWithoutValuation() {
         var from = LocalDateTime.now().plusDays(1).toLocalDate();
         var to = LocalDateTime.now().plusDays(2).toLocalDate();

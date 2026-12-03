@@ -3,9 +3,14 @@ package org.chamber.app;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.Map;
 import org.chamber.app.asset.AssetService;
 import org.chamber.app.asset.CatalogService;
+import org.chamber.app.asset.dto.CatalogOrderRequest;
 import org.chamber.app.asset.dto.AssetCreateRequest;
 import org.chamber.app.asset.dto.AssetResponse;
 import org.chamber.app.asset.dto.AssetUpdateRequest;
@@ -35,6 +40,7 @@ class AssetCatalogIntegrationTest {
     @BeforeEach
     void setUp() {
         jdbc.update("DELETE FROM ast_asset WHERE user_id = ?", USER_ID);
+        jdbc.update("DELETE FROM usr_catalog_order_item WHERE user_id = ?", USER_ID);
         TenantContext.set(USER_ID);
     }
 
@@ -47,6 +53,7 @@ class AssetCatalogIntegrationTest {
     @AfterEach
     void cleanUp() {
         jdbc.update("DELETE FROM ast_asset WHERE user_id = ?", USER_ID);
+        jdbc.update("DELETE FROM usr_catalog_order_item WHERE user_id = ?", USER_ID);
         jdbc.update("DELETE FROM mkt_instrument WHERE note = ?", "用户录入时自动补充");
         TenantContext.clear();
     }
@@ -166,6 +173,59 @@ class AssetCatalogIntegrationTest {
     }
 
     @Test
+    void catalogCustomOrderAppliesBeforePagination() {
+        CatalogResponse full = catalogService.defaultView(USER_ID, null, null, "ALL", 1, 200);
+        assertThat(full.items()).isNotEmpty();
+
+        CatalogResponse.CatalogItem moved = full.items().get(full.items().size() - 1);
+        List<String> savedOrder = catalogService.saveOrder(USER_ID, new CatalogOrderRequest(List.of(
+                new CatalogOrderRequest.Member(moved.marketCode(), moved.symbol()))));
+        assertThat(savedOrder).containsExactly(moved.marketCode() + "/" + moved.symbol());
+
+        CatalogResponse page = catalogService.defaultView(USER_ID, null, null, "ALL", 1, 1);
+        assertThat(page.total()).isEqualTo(full.total());
+        assertThat(page.orderKeys()).containsExactly(moved.marketCode() + "/" + moved.symbol());
+        assertThat(page.items()).hasSize(1);
+        assertThat(page.items().get(0).marketCode()).isEqualTo(moved.marketCode());
+        assertThat(page.items().get(0).symbol()).isEqualTo(moved.symbol());
+        assertThat(page.items().get(0).assetId()).isEqualTo(moved.assetId());
+    }
+    @Test
+    void catalogChangeRateUsesPreviousClosedDailyBar() {
+        String marketCode = "SSE";
+        String symbol = "600519.SH";
+        jdbc.update("DELETE FROM mkt_kline WHERE market_code = ? AND symbol = ?", marketCode, symbol);
+        LocalDateTime currentHour = LocalDateTime.now().truncatedTo(ChronoUnit.HOURS);
+        LocalDateTime previousDay = LocalDate.now().minusDays(1).atStartOfDay();
+
+        jdbc.update(
+                "INSERT INTO mkt_kline (market_code, asset_type, symbol, interval_code, bucket_start, "
+                        + "open, high, low, close, currency, source, closed) "
+                        + "VALUES (?, 'STOCK', ?, '1D', ?, 190, 201, 189, 200, 'CNY', 'TEST', 1)",
+                marketCode, symbol, previousDay);
+        jdbc.update(
+                "INSERT INTO mkt_kline (market_code, asset_type, symbol, interval_code, bucket_start, "
+                        + "open, high, low, close, currency, source, closed) "
+                        + "VALUES (?, 'STOCK', ?, '1H', ?, 218, 221, 217, 220, 'CNY', 'TEST', 1)",
+                marketCode, symbol, currentHour);
+
+        try {
+            CatalogResponse response = catalogService.defaultView(USER_ID, symbol, null, "ALL", 1, 200);
+            CatalogResponse.CatalogItem item = response.items().stream()
+                    .filter(row -> marketCode.equals(row.marketCode()) && symbol.equals(row.symbol()))
+                    .findFirst()
+                    .orElseThrow();
+
+            assertThat(item.lastPrice()).isEqualTo("220.00");
+            assertThat(item.prevClose()).isEqualTo("200.00");
+            assertThat(item.prevCloseAt()).isEqualTo(previousDay.toString());
+            assertThat(item.priceChangeRate()).isEqualTo("10.00");
+        } finally {
+            jdbc.update("DELETE FROM mkt_kline WHERE market_code = ? AND symbol = ?", marketCode, symbol);
+        }
+    }
+
+    @Test
     void dictionaryViewContainsRawAndResolvedSessionWithoutTenantData() {
         DictionaryViewResponse view = catalogService.dictionaryView();
         assertThat(view.types()).extracting(t -> t.code()).contains("STOCK", "GOLD", "CRYPTO");
@@ -176,8 +236,4 @@ class AssetCatalogIntegrationTest {
         assertThat(stockMarket.sessionSource()).isEqualTo("MARKET");
     }
 }
-
-
-
-
 

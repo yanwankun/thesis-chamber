@@ -6,6 +6,7 @@ import java.util.List;
 import org.chamber.app.asset.dto.AssetCreateRequest;
 import org.chamber.app.asset.dto.AssetResponse;
 import org.chamber.app.asset.dto.AssetUpdateRequest;
+import org.chamber.app.asset.dto.CatalogOrderRequest;
 import org.chamber.app.asset.dto.CatalogResponse;
 import org.chamber.app.asset.dto.DictionaryViewResponse;
 import org.chamber.app.security.AuthenticatedUser;
@@ -111,6 +112,16 @@ public class AssetController {
         CatalogResponse response = catalogService.defaultView(
                 principal.userId(), q, type, state, feedStatus, safePage, safeSize);
         return ok(response);
+    }
+
+    @PutMapping("/catalog/order")
+    @PreAuthorize("hasRole('USER')")
+    public ApiResponse<List<String>> saveOrder(@Valid @RequestBody CatalogOrderRequest request) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (!(auth.getPrincipal() instanceof AuthenticatedUser principal)) {
+            throw new BizException(BizCode.TOKEN_STALE);
+        }
+        return ok(catalogService.saveOrder(principal.userId(), request));
     }
 
     private void requireRole(AuthenticatedUser principal, String role) {

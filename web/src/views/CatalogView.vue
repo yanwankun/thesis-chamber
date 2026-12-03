@@ -95,7 +95,7 @@
       <header class="panel-head">
         <div>
           <h2>标的清单</h2>
-          <p>共 {{ Number(result.total ?? 0) }} 条 / 全部 {{ counts.total }} 条 · 默认已录入在前，可长按拖动调整当前页顺序</p>
+          <p>共 {{ Number(result.total ?? 0) }} 条 / 全部 {{ counts.total }} 条 · 默认已录入在前，可长按拖动调整顺序（保存到数据库）</p>
         </div>
         <el-button @click="openManual">新增标的</el-button>
       </header>
@@ -110,9 +110,8 @@
                 <th>代码</th>
                 <th>资产</th>
                 <th>计价币种</th>
-                <th>单位</th>
-                <th>行情源</th>
                 <th class="align-right">最新价</th>
+                <th class="align-right">涨跌幅</th>
                 <th>准入状态</th>
                 <th>采集状态</th>
                 <th class="align-right">当前持仓</th>
@@ -139,11 +138,6 @@
                   </div>
                 </td>
                 <td class="nowrap">{{ item.currency ?? '—' }}</td>
-                <td class="nowrap">{{ item.unit ?? '—' }}</td>
-                <td>
-                  <div class="cell-title">{{ item.provider ?? '—' }}</div>
-                  <div class="cell-sub">{{ marketName(item) }}</div>
-                </td>
                 <td class="align-right nowrap" :title="priceTitle(item)">
                   <span
                     v-if="item.lastPrice != null"
@@ -155,6 +149,14 @@
                     class="session-tag"
                     :class="priceClass(item)"
                   >{{ sessionText(item) }}</span>
+                  <span v-else class="muted">—</span>
+                </td>
+                <td class="align-right nowrap" :title="changeTitle(item)">
+                  <span
+                    v-if="item.priceChangeRate != null"
+                    class="num"
+                    :class="changeClass(item.priceChangeRate)"
+                  >{{ changeText(item.priceChangeRate) }}</span>
                   <span v-else class="muted">—</span>
                 </td>
                 <td>
@@ -196,7 +198,7 @@
                 </td>
               </tr>
               <tr v-if="!items.length" key="empty">
-                <td colspan="10" class="empty">
+                <td colspan="9" class="empty">
                   没有匹配的标的。清空搜索或放宽类型 / 状态筛选。
                 </td>
               </tr>
@@ -243,6 +245,13 @@
                 class="session-tag"
                 :class="priceClass(item)"
               >{{ sessionText(item) }}</span>
+              <span v-else>—</span>
+              · 涨跌幅
+              <span
+                v-if="item.priceChangeRate != null"
+                class="num"
+                :class="changeClass(item.priceChangeRate)"
+              >{{ changeText(item.priceChangeRate) }}</span>
               <span v-else>—</span>
               ·
               {{ hasPosition(item) ? '当前持仓 ' + formatPosition(item.quantity) + ' ' + (item.unit ?? '') : '尚未录入' }}
@@ -452,7 +461,6 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 import type { ComponentPublicInstance } from 'vue';
 import { useRouter } from 'vue-router';
-import { authState } from '../stores/auth';
 import { ElMessage } from 'element-plus';
 import AssetDialog from '../components/AssetDialog.vue';
 import Pager from '../components/Pager.vue';
@@ -487,6 +495,9 @@ interface CatalogItem {
   priceAt?: string | null;
   priceStale?: boolean | null;
   sessionOpen?: boolean | null;
+  prevClose?: string | null;
+  prevCloseAt?: string | null;
+  priceChangeRate?: string | null;
   catalogMiss?: boolean;
   note?: string | null;
 }
@@ -554,7 +565,7 @@ const detailDialog = reactive<{
 });
 let searchTimer: number | undefined;
 
-/** 长按拖动只调整当前浏览器中的展示顺序；服务端仍负责筛选和分页。 */
+/** 长按拖动保存用户级目录顺序；服务端在分页前排序。 */
 const CATALOG_ORDER_VERSION = 1;
 const DRAG_HOLD_MS = 300;
 const DRAG_MOVE_TOLERANCE = 6;
@@ -565,6 +576,7 @@ const dragOverIndex = ref(-1);
 const dragOverSide = ref<'up' | 'down' | null>(null);
 const dragItems = ref<CatalogItem[]>([]);
 const orderRanks = ref<Map<string, number>>(new Map());
+const catalogOrderKeys = ref<string[]>([]);
 const tableListEl = ref<ComponentPublicInstance | HTMLElement | null>(null);
 const cardListEl = ref<ComponentPublicInstance | HTMLElement | null>(null);
 let holdTimer: number | null = null;
@@ -578,11 +590,9 @@ const orderedItems = computed(() => {
   if (!ranks.size) return items.value;
   return items.value.map((item, index) => ({ item, index }))
     .sort((left, right) => {
-      const leftRank = ranks.get(catalogKey(left.item));
-      const rightRank = ranks.get(catalogKey(right.item));
-      if (leftRank !== undefined && rightRank !== undefined) return leftRank - rightRank;
-      if (leftRank !== undefined) return -1;
-      if (rightRank !== undefined) return 1;
+      const leftRank = ranks.get(catalogOrderKey(left.item)) ?? Number.MAX_SAFE_INTEGER;
+      const rightRank = ranks.get(catalogOrderKey(right.item)) ?? Number.MAX_SAFE_INTEGER;
+      if (leftRank !== rightRank) return leftRank - rightRank;
       return left.index - right.index;
     })
     .map(entry => entry.item);
@@ -628,6 +638,20 @@ async function load(): Promise<void> {
   errorMessage.value = '';
   try {
     result.value = await assetApi.catalog({ ...filters });
+    applyCatalogOrder(toArray<string>(result.value.orderKeys));
+
+    const legacyKeys = readLegacyCatalogOrder();
+    if (!catalogOrderKeys.value.length && legacyKeys.length) {
+      const saved = await assetApi.saveCatalogOrder({
+        items: legacyKeys.map(key => {
+          const [marketCode, symbol] = key.split('/');
+          return { marketCode, symbol };
+        })
+      });
+      applyCatalogOrder(toArray<string>(saved.orderKeys));
+      window.localStorage.removeItem(legacyCatalogStorageKey());
+      result.value = await assetApi.catalog({ ...filters });
+    }
   } catch (error) {
     result.value = {};
     errorMessage.value = getErrorMessage(error, '资产目录加载失败');
@@ -672,38 +696,68 @@ function catalogKey(item: CatalogItem): string {
   return String(item.marketCode ?? '') + '/' + String(item.symbol ?? '') + '/' + String(item.assetId ?? 'candidate');
 }
 
-function catalogStorageKey(): string {
-  const userId = authState.user?.id;
-  return 'chamber.catalog.order.' + (typeof userId === 'number' && Number.isFinite(userId) ? String(userId) : 'anonymous');
+function catalogOrderKey(item: CatalogItem): string {
+  return String(item.marketCode ?? '') + '/' + String(item.symbol ?? '');
 }
 
-/** 顺序保存在本浏览器；接口结果更新后，未知 key 会自然回退到服务端顺序。 */
-function restoreCatalogOrder(): void {
+function orderMember(key: string): { marketCode: string; symbol: string } {
+  const [marketCode = '', symbol = ''] = key.split('/');
+  return { marketCode, symbol };
+}
+
+function applyCatalogOrder(keys: string[]): void {
+  const validKeys = keys.filter(key => typeof key === 'string' && key.includes('/'));
+  catalogOrderKeys.value = validKeys;
+  orderRanks.value = new Map(validKeys.map((key, index) => [key, index]));
+}
+
+function legacyCatalogStorageKey(): string {
+  const userId = Number(authUser()?.id);
+  return 'chamber.catalog.order.' + (Number.isFinite(userId) && userId > 0 ? String(userId) : 'anonymous');
+}
+
+function authUser(): Record<string, any> | null {
   try {
-    const raw = window.localStorage.getItem(catalogStorageKey());
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as { version?: unknown; keys?: unknown };
-    if (parsed.version !== CATALOG_ORDER_VERSION || !Array.isArray(parsed.keys)) return;
-    const keys = parsed.keys.filter((key): key is string => typeof key === 'string');
-    orderRanks.value = new Map(keys.map((key, index) => [key, index]));
+    return JSON.parse(window.localStorage.getItem('chamber.auth.user') ?? 'null') as Record<string, any>;
   } catch {
-    // 损坏的本地偏好不应阻断目录加载。
+    return null;
   }
 }
 
-function persistCatalogOrder(rows: CatalogItem[]): void {
-  const keys = rows.map(catalogKey);
+/** 一次性迁移旧浏览器顺序；数据库保存后不再使用本地偏好。 */
+function readLegacyCatalogOrder(): string[] {
+  try {
+    const raw = window.localStorage.getItem(legacyCatalogStorageKey());
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as { version?: unknown; keys?: unknown };
+    if (parsed.version !== 1 || !Array.isArray(parsed.keys)) return [];
+    return parsed.keys.filter((key): key is string => typeof key === 'string' && key.includes('/'))
+      .map(key => key.split('/').slice(0, 2).join('/'));
+  } catch {
+    return [];
+  }
+}
+
+async function persistCatalogOrder(rows: CatalogItem[]): Promise<void> {
+  const nextKeys = rows.map(catalogOrderKey);
+  const previousKeys = catalogOrderKeys.value;
+  const nextSet = new Set(nextKeys);
+  const positions = nextKeys
+    .map(key => previousKeys.indexOf(key))
+    .filter(position => position >= 0);
+  const insertAt = positions.length ? Math.min(...positions) : previousKeys.length;
+  const remaining = previousKeys.filter(key => !nextSet.has(key));
+  const keys = [...remaining.slice(0, insertAt), ...nextKeys, ...remaining.slice(insertAt)];
+
+  catalogOrderKeys.value = keys;
   orderRanks.value = new Map(keys.map((key, index) => [key, index]));
   try {
-    window.localStorage.setItem(catalogStorageKey(), JSON.stringify({
-      version: CATALOG_ORDER_VERSION,
-      keys
-    }));
-  } catch {
-    // 隐私模式或容量不足时只保留本次会话顺序。
+    const saved = await assetApi.saveCatalogOrder({ items: keys.map(orderMember) });
+    applyCatalogOrder(toArray<string>(saved.orderKeys));
+  } catch (error) {
+    errorMessage.value = getErrorMessage(error, '目录顺序保存失败');
   }
 }
-
 function listRoot(source: DragSource): HTMLElement | null {
   const value = source === 'table' ? tableListEl.value : cardListEl.value;
   if (!value) return null;
@@ -833,7 +887,7 @@ function endDrag(): void {
   dragItems.value = [];
   pressStart = null;
   pressIndex = -1;
-  if (wasDragging && rows.length) persistCatalogOrder(rows);
+  if (wasDragging && rows.length) void persistCatalogOrder(rows);
 }
 
 function stateText(value: unknown): string {
@@ -913,6 +967,25 @@ function sessionText(item: CatalogItem): string {
   return item.sessionOpen === true ? '交易中' : '休市';
 }
 
+function changeClass(value: string | null): string {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed === 0) return '';
+  return parsed > 0 ? 'pos' : 'neg';
+}
+
+function changeText(value: string | null): string {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return '—';
+  const sign = parsed > 0 ? '+' : '';
+  return sign + parsed.toFixed(2) + '%';
+}
+
+function changeTitle(item: CatalogItem): string {
+  if (item.priceChangeRate == null) return '无上日收盘基准';
+  const close = item.prevClose == null ? '—' : formatMoney(item.prevClose, item.currency);
+  const at = item.prevCloseAt ? formatDateTime(item.prevCloseAt) : '未知时间';
+  return `上日收盘 ${close}；基准时间 ${at}`;
+}
 function formatPosition(value: unknown): string {
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return '—';
@@ -1075,7 +1148,6 @@ function openPreviewHelp(_item: CatalogItem): void {
 }
 
 onMounted(() => {
-  restoreCatalogOrder();
   void load();
   void loadFavoriteGroups();
 });
@@ -1433,7 +1505,6 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 9px;
-  min-width: 210px;
 }
 
 .asset-copy {
@@ -1798,10 +1869,5 @@ onBeforeUnmount(() => {
   }
 }
 </style>
-
-
-
-
-
 
 

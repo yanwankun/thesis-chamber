@@ -94,16 +94,30 @@
           stroke-linejoin="round"
           stroke-linecap="round"
         />
-        <circle
-          v-for="point in plotted"
-          :key="point.index"
-          :cx="point.x"
-          :cy="point.y"
-          r="3"
-          fill="#3c637f"
-          class="pointer"
-          @click="emitPoint(point.raw)"
+        <path
+          v-if="liveConnection"
+          :d="segmentPath(liveConnection)"
+          fill="none"
+          stroke="#85500f"
+          stroke-dasharray="7 5"
+          stroke-width="2"
+          stroke-linejoin="round"
+          stroke-linecap="round"
+          class="live-line"
         />
+        <template v-for="point in plotted" :key="point.index">
+          <circle
+            :cx="point.x"
+            :cy="point.y"
+            :r="point.raw.live === true ? 4.5 : 3"
+            :fill="point.raw.live === true ? '#fffdf6' : '#3c637f'"
+            :stroke="point.raw.live === true ? '#85500f' : 'transparent'"
+            stroke-width="1.8"
+            :stroke-dasharray="point.raw.live === true ? '2.5 2' : undefined"
+            :class="point.raw.live === true ? 'pointer live-pointer' : 'pointer'"
+            @click="emitPoint(point.raw)"
+          />
+        </template>
 
         <!-- 校准标记：锚点与前一可见时点之间的红色虚线区域，点击查看校准记录 -->
         <g
@@ -212,6 +226,7 @@
     >
       <div class="tip-title">{{ tooltip.time }}</div>
       <div class="tip-value">
+        <span v-if="tooltip.live" class="tip-live">实时估算</span>
         <span class="tip-caption">{{ tooltip.valueCaption }}</span>
         <b>{{ tooltip.value }}</b>
       </div>
@@ -319,7 +334,7 @@ const root = ref<HTMLElement | null>(null);
 const chartWidth = ref(0);
 const chartHeight = computed(() => Math.max(220, Number(props.height) || 300));
 const plotLeft = 64;
-const plotRight = 32;
+const plotRight = 20;
 const plotTop = 18;
 const plotBottom = 46;
 let resizeObserver: ResizeObserver | null = null;
@@ -468,10 +483,12 @@ const bounds = computed(() => {
 
 const plotWidth = computed(() => Math.max(1, chartWidth.value - plotLeft - plotRight));
 const plotHeight = computed(() => Math.max(1, chartHeight.value - plotTop - plotBottom));
+const hasLiveTail = computed(() => rows.value.some(row => row.live === true));
+const dataPlotWidth = computed(() => Math.max(1, plotWidth.value - (hasLiveTail.value ? 80 : 0)));
 
 function xAt(index: number): number {
   const width = Math.max(visibleRows.value.length - 1, 1);
-  return plotLeft + (index / width) * plotWidth.value;
+  return plotLeft + (index / width) * dataPlotWidth.value;
 }
 
 function yAt(value: number): number {
@@ -502,10 +519,21 @@ function segmentPath(points: Plotted[], carried = false): string {
   }
   return path;
 }
+const livePlotted = computed(() => plotted.value.find(point => point.raw.live === true) ?? null);
+
+const normalPlotted = computed(() => plotted.value.filter(point => point.raw.live !== true));
+
+const liveConnection = computed<Plotted[] | null>(() => {
+  if (!livePlotted.value) return null;
+  const previous = [...normalPlotted.value].reverse().find(point => point.index < livePlotted.value!.index);
+  if (!previous || livePlotted.value.index !== previous.index + 1) return null;
+  return [previous, livePlotted.value];
+});
+
 const segments = computed(() => {
   const result: Plotted[][] = [];
   let current: Plotted[] = [];
-  for (const point of plotted.value) {
+  for (const point of normalPlotted.value) {
     current.push(point);
     const nextValue = numericValue(displayRows.value[point.index + 1]?.[props.yKey]);
     if (nextValue === null) {
@@ -703,9 +731,14 @@ const tooltip = computed(() => {
     ? `原币 ${formatValueText(numericValue(row.value))} ${String(row.currency)} · 汇率 ${formatValueText(numericValue(row.fxRateToCny))}`
     : '';
 
+  const tooltipTime = row.live === true && row.capturedAt
+    ? row.capturedAt
+    : row[props.xKey];
+
   return {
-    time: formatDateValue(row[props.xKey], true),
+    time: formatDateValue(tooltipTime, true),
     valueCaption: props.yKey === 'valueCny' ? '折 CNY' : '数值',
+    live: row.live === true,
     value: value === null ? '—' : formatValueText(value),
     fx: fxText,
     preBaseline,
@@ -747,7 +780,8 @@ function onHoverMove(event: MouseEvent): void {
   const rect = root.value?.getBoundingClientRect();
   if (!rect) return;
   const x = event.clientX - rect.left;
-  const ratio = clampNumber((x - plotLeft) / plotWidth.value, 0, 1);
+  // 与渲染同比例：有实时尾巴时数据点只铺 dataPlotWidth，右侧 80px 属于虚线延伸区。
+  const ratio = clampNumber((x - plotLeft) / dataPlotWidth.value, 0, 1);
   hoverIndex.value = Math.round(ratio * Math.max(displayRows.value.length - 1, 0));
   tooltipPosition.value = { x, y: event.clientY - rect.top };
 }
@@ -867,9 +901,53 @@ const xTicks = computed<XTick[]>(() => {
   // 末尾通常代表最新数据点；与上一个刻度保持足够距离时单独显示。
   const lastIndex = visibleRows.value.length - 1;
   const lastTick = ticks[ticks.length - 1];
-  const lastX = plotLeft + plotWidth.value;
+  const lastX = xAt(lastIndex);
+  const lastTime: Date | null = times[lastIndex] ?? null;
   if (lastTick && !seenIndexes.has(lastIndex) && lastX - lastTick.x >= 70) {
-    ticks.push({ index: lastIndex, x: lastX, label: formatDateValue(visibleRows.value[lastIndex][props.xKey], stepHours < 24), anchor: 'end' });
+    const latestRowTime = parseDateValue(visibleRows.value[lastIndex][props.xKey]);
+    const previousRowTime = lastTime && lastTime.getTime() - 5 * hourMs >= 0
+      ? new Date(lastTime.getTime() - 5 * hourMs)
+      : null;
+    const sameDateAsPrevious = latestRowTime !== null && previousRowTime !== null
+      && startOfDay(latestRowTime) === startOfDay(previousRowTime);
+    ticks.push({
+      index: lastIndex,
+      x: lastX,
+      label: sameDateAsPrevious
+        ? formatDateValue(latestRowTime, true).split(' ')[1] ?? '—'
+        : formatDateValue(visibleRows.value[lastIndex][props.xKey], stepHours < 24),
+      anchor: 'end'
+    });
+  }
+  // 末尾点可能是当前小时的实时估算；与上一个常规刻度超过 4 小时时补一个中间刻度。
+  if (lastTick && lastTime && lastTick.index !== lastIndex) {
+    const previousTime = parseDateValue(visibleRows.value[lastTick.index][props.xKey]);
+    if (previousTime && lastTime.getTime() - previousTime.getTime() >= 4 * hourMs) {
+      const contextTime = new Date(lastTime.getTime() - 2 * hourMs);
+      const contextIndex = Math.min(lastIndex, Math.max(0,
+        Math.round((contextTime.getTime() - first.getTime()) / pointStepMs)));
+      if (contextIndex > lastTick.index && contextIndex < lastIndex && !seenIndexes.has(contextIndex)) {
+        const contextDate = parseDateValue(visibleRows.value[contextIndex][props.xKey]);
+        const sameDayAsLast = contextDate !== null && lastTime !== null
+          && startOfDay(contextDate) === startOfDay(lastTime);
+        ticks.push({
+          index: contextIndex,
+          x: xAt(contextIndex),
+          label: sameDayAsLast
+            ? formatDateValue(visibleRows.value[contextIndex][props.xKey], true).split(' ')[1] ?? '—'
+            : formatDateValue(visibleRows.value[contextIndex][props.xKey], stepHours < 24),
+          anchor: 'end'
+        });
+      }
+    }
+  }
+  // 相邻末端刻度在同一日期时只显示时间，避免完整日期把中间时间挤掉。
+  if (lastTick && lastTime) {
+    const lastTickTime = parseDateValue(visibleRows.value[lastTick.index][props.xKey]);
+    if (lastTickTime && startOfDay(lastTickTime) === startOfDay(lastTime)
+      && lastTime.getTime() - lastTickTime.getTime() <= 12 * hourMs) {
+      lastTick.label = formatDateValue(lastTickTime, true).split(' ')[1] ?? '—';
+    }
   }
   if (ticks.length === 1) {
     return [{ ...ticks[0], anchor: ticks[0].index === 0 ? 'start' : 'end' }];
@@ -924,7 +1002,9 @@ function parseDateValue(value: unknown): Date | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
-function startOfDay(date: Date): number {
+function startOfDay(date: Date | null): number {
+  if (!date) return 0;
+
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
 
@@ -1013,6 +1093,15 @@ onBeforeUnmount(() => {
 .pointer {
   cursor: pointer;
 }
+
+.live-pointer {
+  filter: drop-shadow(0 0 2px rgba(133, 80, 15, 0.28));
+}
+
+.live-line {
+  opacity: 0.9;
+}
+
 
 .crosshair {
   stroke: #7d8279;
@@ -1130,6 +1219,17 @@ onBeforeUnmount(() => {
   font-family: "Cascadia Mono", Consolas, monospace;
 }
 
+.tip-live {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 4px;
+  border: 1px solid rgba(232, 164, 155, 0.6);
+  border-radius: 3px;
+  color: #f3d3b6;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
 .tip-fx {
   color: #aab0a6;
   font-size: 11px;
@@ -1176,4 +1276,5 @@ onBeforeUnmount(() => {
   font-size: 10px;
 }
 </style>
+
 

@@ -52,6 +52,17 @@ public class PriceService {
     @Transactional(noRollbackFor = BizException.class)
     public ResolvedPrice resolve(String marketCode, String classCode, String symbol,
                                  String currency, LocalDateTime at, boolean allowFetch) {
+        return resolve(marketCode, classCode, symbol, currency, at, allowFetch, false);
+    }
+
+    /**
+     * 077/078：PAUSED 标的允许使用最后有效价且不受 24h 沿用窗口限制（ignoreReuseWindow=true），
+     * 避免暂停采集后总资产瞬间缩水或 48h 后缺价失败。其余调用保持窗口约束。
+     */
+    @Transactional(noRollbackFor = BizException.class)
+    public ResolvedPrice resolve(String marketCode, String classCode, String symbol,
+                                 String currency, LocalDateTime at, boolean allowFetch,
+                                 boolean ignoreReuseWindow) {
         MktPriceSnapshot exact = selectOne(marketCode, symbol, at);
         if (exact != null) {
             return new ResolvedPrice(marketCode, symbol, exact.getPrice(), exact.getCapturedAt(),
@@ -68,11 +79,13 @@ public class PriceService {
         MktKline latestClosed = selectLatestClosedHourly(marketCode, symbol, currency, at);
         if (latestClosed != null
                 && (latest == null || latestClosed.getBucketStart().isAfter(latest.getCapturedAt()))
-                && Duration.between(latestClosed.getBucketStart(), at).compareTo(reuseWindow) <= 0) {
+                && (ignoreReuseWindow
+                || Duration.between(latestClosed.getBucketStart(), at).compareTo(reuseWindow) <= 0)) {
             return new ResolvedPrice(marketCode, symbol, latestClosed.getClose(),
                     latestClosed.getBucketStart(), true, true);
         }
-        if (latest != null && Duration.between(latest.getCapturedAt(), at).compareTo(reuseWindow) <= 0) {
+        if (latest != null && (ignoreReuseWindow
+                || Duration.between(latest.getCapturedAt(), at).compareTo(reuseWindow) <= 0)) {
             return new ResolvedPrice(marketCode, symbol, latest.getPrice(), latest.getCapturedAt(),
                     latest.getStale() == 1, true);
         }

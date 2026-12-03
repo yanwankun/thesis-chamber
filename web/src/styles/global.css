@@ -111,6 +111,8 @@ table.data tr.pre td:first-child { border-left: 2px solid #d9c9a8; padding-left:
 .tag.preview { color: var(--out); }
 
 .empty { padding: 26px; text-align: center; color: var(--ink-3); }
+.session-status { color: #976206; font-size: 12px; white-space: nowrap; }
+.session-status.ended { color: #3c637f; }
 .error-text { color: var(--up); }
 .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
 .filters { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }

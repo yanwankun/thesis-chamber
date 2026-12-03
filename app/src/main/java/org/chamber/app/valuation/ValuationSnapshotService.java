@@ -39,6 +39,7 @@ public class ValuationSnapshotService {
     private final PriceService priceService;
     private final FxRateService fxRateService;
     private final FinancialDayService financialDayService;
+    private final TradingSessionRegistry sessionRegistry;
     private final ObjectMapper objectMapper;
 
     public ValuationSnapshotService(ValValuationSnapshotMapper valuationMapper,
@@ -47,6 +48,7 @@ public class ValuationSnapshotService {
                                     PriceService priceService,
                                     FxRateService fxRateService,
                                     FinancialDayService financialDayService,
+                                    TradingSessionRegistry sessionRegistry,
                                     ObjectMapper objectMapper) {
         this.valuationMapper = valuationMapper;
         this.holdingMapper = holdingMapper;
@@ -54,6 +56,7 @@ public class ValuationSnapshotService {
         this.priceService = priceService;
         this.fxRateService = fxRateService;
         this.financialDayService = financialDayService;
+        this.sessionRegistry = sessionRegistry;
         this.objectMapper = objectMapper;
     }
 
@@ -141,9 +144,14 @@ public class ValuationSnapshotService {
             }
             if (asset.getQuantity().signum() > 0) {
                 try {
+                    boolean paused = "PAUSED".equals(asset.getFeedStatus());
+                    // 门控：休市不触发 Provider 拉新报价，只沿用最后有效价（避免写入休市新快照）；
+                    // PAUSED 标的放行沿用窗口限制，仍用最后有效价。
+                    boolean marketOpen = sessionRegistry.resolve(asset.getMarketCode(), asset.getClassCode(), capturedAt).open();
+                    boolean allowFetch = publishable && marketOpen && !paused;
                     PriceService.ResolvedPrice price = publishable
                             ? priceService.resolve(asset.getMarketCode(), asset.getClassCode(), asset.getSymbol(),
-                                    asset.getCurrency(), capturedAt, true)
+                                    asset.getCurrency(), capturedAt, allowFetch, paused)
                             : resolveStored(asset, capturedAt);
                     prices.put(asset.getId(), price);
                 } catch (BizException error) {

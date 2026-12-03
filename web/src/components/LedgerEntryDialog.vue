@@ -228,6 +228,8 @@ const visible = computed({
 });
 
 const mode = ref<'TRADE' | 'CASH_FLOW' | 'BATCH'>('TRADE');
+// 幂等键在每次打开对话框时生成一次并复用；提交失败重试沿用同一键，避免重复入账。
+const pendingIdempotencyKey = ref<string>('');
 const assets = ref<AssetOption[]>([]);
 const accounts = ref<AccountOption[]>([]);
 const checking = ref(false);
@@ -285,6 +287,7 @@ function optionId(value: unknown): number | undefined {
 
 async function loadOptions(): Promise<void> {
   errorMessage.value = '';
+  pendingIdempotencyKey.value = crypto.randomUUID();
   try {
     const [assetResult, accountResult] = await Promise.all([
       assetApi.list({ status: 'ALL', holding: 'ALL', pageNo: 1, pageSize: 200 }),
@@ -440,7 +443,7 @@ function currentPath(): string {
 }
 
 function idempotencyKey(): string {
-  return crypto.randomUUID();
+  return pendingIdempotencyKey.value;
 }
 
 function validate(): string | null {
@@ -494,6 +497,7 @@ async function submit(): Promise<void> {
     trackLedgerPublication(result, '记账成功，账本已发布');
     visible.value = false;
     precheckResult.value = null;
+    pendingIdempotencyKey.value = '';
   } catch (error) {
     errorMessage.value = getErrorMessage(error, '提交失败，草稿已保留');
   } finally {

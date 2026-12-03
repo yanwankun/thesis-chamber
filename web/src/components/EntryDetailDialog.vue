@@ -94,6 +94,8 @@ const errorMessage = ref('');
 const entry = ref<Record<string, any> | null>(null);
 const reason = ref('');
 const amend = reactive({ qty: 0, price: 0, fee: 0, amount: 0, occurredAt: '' });
+// 红冲/更正的幂等键：每次打开详情生成一次，失败重试复用，避免重复红冲。
+let pendingIdempotencyKey = '';
 
 const revisions = computed(() => toArray<Record<string, any>>(entry.value?.revisions).slice().reverse());
 const canAmend = computed(() => Boolean(entry.value?.canAmend) && !entry.value?.preBaseline && !entry.value?.voided);
@@ -107,6 +109,7 @@ async function load(): Promise<void> {
   if (!props.id) return;
   loading.value = true;
   errorMessage.value = '';
+  pendingIdempotencyKey = crypto.randomUUID();
   try {
     entry.value = await ledgerApi.detail(props.source, props.id);
     amend.qty = Number(entry.value?.quantity ?? 0);
@@ -185,8 +188,8 @@ async function reverseEntry(): Promise<void> {
     const path = props.source === 'TRADE' ? '/trades/' + props.id + '/reverse' : '/cash-flows/' + props.id + '/reverse';
     await ledgerApi.precheck('POST', path, body);
     const result = props.source === 'TRADE'
-      ? await ledgerApi.reverseTrade(props.id, body, crypto.randomUUID())
-      : await ledgerApi.reverseCashFlow(props.id, body, crypto.randomUUID());
+      ? await ledgerApi.reverseTrade(props.id, body, pendingIdempotencyKey)
+      : await ledgerApi.reverseCashFlow(props.id, body, pendingIdempotencyKey);
     trackLedgerPublication(result, '撤销凭证已发布', () => {
       emit('refreshed');
       if (visible.value) void load();

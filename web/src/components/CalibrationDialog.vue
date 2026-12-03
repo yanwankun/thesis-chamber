@@ -142,6 +142,8 @@ const positions = ref<PositionRow[]>([]);
 const cashAccounts = ref<CashRow[]>([]);
 const records = ref<CalibrationRecord[]>([]);
 const reason = ref('');
+// 校准/撤销的幂等键：每次打开对话框生成一次，失败重试复用，避免重复校准。
+let pendingIdempotencyKey = '';
 
 const frozen = computed(() => !context.value?.canCalibrate);
 const latestBatchId = computed(() => records.value[0]?.batchId ?? null);
@@ -149,6 +151,7 @@ const latestBatchId = computed(() => records.value[0]?.batchId ?? null);
 async function load(): Promise<void> {
   loading.value = true;
   errorMessage.value = '';
+  pendingIdempotencyKey = crypto.randomUUID();
   try {
     const [contextResult, curveResult] = await Promise.all([
       ledgerApi.calibrationContext(),
@@ -219,8 +222,9 @@ async function submit(): Promise<void> {
         cashAccountId: item.cashAccountId,
         balance: item.inputBalance
       }))
-    }, crypto.randomUUID(), String(context.value?.ledgerVersion ?? ''));
+    }, pendingIdempotencyKey, String(context.value?.ledgerVersion ?? ''));
     ElMessage.success('校准已发布');
+    pendingIdempotencyKey = '';
     notifyLedgerRefreshed();
     emit('refreshed');
     await load();
@@ -240,8 +244,9 @@ async function revert(batchId: number): Promise<void> {
   saving.value = true;
   errorMessage.value = '';
   try {
-    await ledgerApi.revertCalibration(batchId, crypto.randomUUID());
+    await ledgerApi.revertCalibration(batchId, pendingIdempotencyKey);
     ElMessage.success('校准撤销已提交');
+    pendingIdempotencyKey = '';
     notifyLedgerRefreshed(batchId);
     emit('refreshed');
     await load();

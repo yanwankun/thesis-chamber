@@ -58,7 +58,7 @@
         </div>
         <div class="table-scroll mt">
           <table class="data">
-            <thead><tr><th>代码</th><th>资产</th><th>状态</th><th class="num">账本最新价</th><th class="num">当前持仓</th><th>操作</th></tr></thead>
+            <thead><tr><th>代码</th><th>资产</th><th>状态</th><th class="num">账本最新价</th><th class="num">涨跌幅</th><th class="num">当前持仓</th><th>操作</th></tr></thead>
             <tbody>
               <tr v-for="item in members" :key="String(item.itemId)">
                 <td class="mono">{{ item.symbol }}</td>
@@ -68,6 +68,13 @@
                 </td>
                 <td><span class="stamp" :class="statusOf(item).cls">{{ statusOf(item).label }}</span></td>
                 <td class="num">{{ item.lastPrice == null ? '—' : formatMoney(item.lastPrice) }}</td>
+                <td class="num" :title="changeTitle(item)">
+                  <span
+                    v-if="item.priceChangeRate != null"
+                    :class="changeClass(item.priceChangeRate)"
+                  >{{ changeText(item.priceChangeRate) }}</span>
+                  <span v-else>—</span>
+                </td>
                 <td class="num">{{ holdingText(item) }}</td>
                 <td class="row-ops">
                   <el-button text size="small" type="primary" :disabled="!item.assetId" @click="openKline(item)">K线</el-button>
@@ -75,7 +82,7 @@
                   <el-button text size="small" type="danger" @click="removeMember(item)">移出</el-button>
                 </td>
               </tr>
-              <tr v-if="!members.length"><td colspan="6" class="empty">当前分组暂无成员</td></tr>
+              <tr v-if="!members.length"><td colspan="7" class="empty">当前分组暂无成员</td></tr>
             </tbody>
           </table>
         </div>
@@ -532,6 +539,27 @@ function holdingText(item: Record<string, any>): string {
   return formatNumber(item.quantity, digits) + (item.unit ? ' ' + item.unit : '');
 }
 
+/** 涨跌幅：与目录页一致，基准为上一日已收盘日 K close；缺失显示 —。 */
+function changeClass(value: string | null): string {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed === 0) return '';
+  return parsed > 0 ? 'pos' : 'neg';
+}
+
+function changeText(value: string | null): string {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return '—';
+  const sign = parsed > 0 ? '+' : '';
+  return sign + parsed.toFixed(2) + '%';
+}
+
+function changeTitle(item: Record<string, any>): string {
+  if (item.priceChangeRate == null) return '无上日收盘基准';
+  const close = item.prevClose == null ? '—' : formatMoney(item.prevClose, item.currency);
+  const at = item.prevCloseAt ? formatDateTime(item.prevCloseAt) : '未知时间';
+  return `上日收盘 ${close}；基准时间 ${at}`;
+}
+
 /** K 线页按 source 高亮来源菜单并显示「返回我的收藏」。 */
 function openKline(item: Record<string, any>): void {
   if (item.assetId != null) void router.push('/market/' + item.assetId + '?source=favorites');
@@ -640,3 +668,7 @@ tr.selected td { background: #edf2f7; }
 .stamp.prev { color: #85500f; border-color: #e3c9a2; background: #faf3e7; }
 .stamp.miss { color: #ae3529; border-color: #e6c2bd; background: #fbeeea; }
 </style>
+
+
+
+

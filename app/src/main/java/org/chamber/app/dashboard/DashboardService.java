@@ -103,14 +103,26 @@ values.forEach(row -> row.remove("sortValueCny"));
         }
         String totalCny = totalComplete ? money(totalValueCny, 2) : null;
         BigDecimal netCashFlowToday = netCashFlow(businessDate, asOf);
-        BigDecimal dailyPnl = latest == null ? null : latest.getDailyPnl();
+        // 看板当日盈亏必须与收益归因 / 当日盈亏拆解同源：上一 EOD 以来的累计值，
+        // 不能直接用最新快照的单区间切片（那只是相邻两个估值时点之间的盈亏）。
+        DayPnl dayPnl = cumulativeDayPnl(latest, asOf, businessDate);
+        BigDecimal dailyPnl = dayPnl.value();
+        BigDecimal dailyPnlRate = null;
+        if (dailyPnl != null && totalComplete) {
+            BigDecimal beginAsset = totalValueCny.subtract(dailyPnl)
+                    .subtract(netCashFlow(dayPnl.boundaryAt() == null ? businessDate.atStartOfDay() : dayPnl.boundaryAt(), asOf));
+            if (beginAsset.signum() != 0) {
+                dailyPnlRate = dailyPnl.divide(beginAsset, MathContext.DECIMAL64)
+                        .setScale(6, RoundingMode.HALF_UP);
+            }
+        }
         Map<String, Object> valuation = valuationStatus(latest, succeeded, carried, failed, assets.size());
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("asOf", asOf); data.put("businessDate", businessDate); data.put("ledgerVersion", ledgerVersion());
         data.put("valuesByCurrency", values); data.put("netCashFlowToday", money(netCashFlowToday, 2));
         data.put("totalValueCny", totalCny);
         data.put("dailyPnl", dailyPnl == null ? null : money(dailyPnl, 2));
-        data.put("dailyPnlRate", latest == null || latest.getDailyPnlRate() == null ? null : money(latest.getDailyPnlRate(), 6));
+        data.put("dailyPnlRate", dailyPnlRate == null ? null : money(dailyPnlRate, 6));
         data.put("holdingPnl", money(holdingPnl, 2)); data.put("holdingPnlRate", holdingPnlRate(holdingPnl, holdings));
         data.put("stale", !staleAssets.isEmpty()); data.put("staleAssets", staleAssets);
         data.put("reconcileStatus", latest == null ? "PASS" : latest.getReconcileStatus());
@@ -155,14 +167,50 @@ values.forEach(row -> row.remove("sortValueCny"));
     }
 
     private BigDecimal netCashFlow(LocalDate businessDate, LocalDateTime asOf) {
+        return netCashFlow(businessDate.atStartOfDay(), asOf);
+    }
+
+    private BigDecimal netCashFlow(LocalDateTime from, LocalDateTime to) {
         BigDecimal result = BigDecimal.ZERO;
         for (AstCashFlow flow : cashFlowMapper.selectList(new QueryWrapper<AstCashFlow>()
-                .ge("occurred_at", businessDate.atStartOfDay()).le("occurred_at", asOf)
+                .ge("occurred_at", from).le("occurred_at", to)
                 .isNull("voided_at").isNull("reverse_of"))) {
             result = result.add(("DEPOSIT".equals(flow.getType()) ? flow.getAmount() : flow.getAmount().negate())
                     .multiply(orZero(flow.getFxRate())));
         }
         return result;
+    }
+
+    private record DayPnl(BigDecimal value, LocalDateTime boundaryAt) { }
+
+    /**
+     * 当日盈亏 = 上一用户级 EOD 快照之后、截至当前快照的所有区间盈亏之和。
+     * 快照本身的 dailyPnl 是相邻两个估值时点的切片，直接当“今日收益”会与归因拆解冲突。
+     */
+    private DayPnl cumulativeDayPnl(ValValuationSnapshot latest, LocalDateTime asOf, LocalDate businessDate) {
+        if (latest == null) return new DayPnl(null, null);
+        LocalDateTime boundaryAt = null;
+        List<ValValuationSnapshot> eods = valuationMapper.selectList(new QueryWrapper<ValValuationSnapshot>()
+                .eq("is_current", 1).eq("is_eod", 1).le("captured_at", asOf)
+                .orderByDesc("captured_at").orderByDesc("id").last("LIMIT 2"));
+        if (!eods.isEmpty()) {
+            boolean latestIsEod = latest.getIsEod() != null && latest.getIsEod() == 1;
+            ValValuationSnapshot boundary = latestIsEod && eods.size() > 1 ? eods.get(1) : eods.get(0);
+            boundaryAt = boundary.getCapturedAt();
+        }
+        QueryWrapper<ValValuationSnapshot> query = new QueryWrapper<ValValuationSnapshot>()
+                .eq("is_current", 1).le("captured_at", asOf);
+        if (boundaryAt == null) query.eq("business_date", businessDate);
+        else query.gt("captured_at", boundaryAt);
+        BigDecimal sum = BigDecimal.ZERO;
+        boolean hasValue = false;
+        for (ValValuationSnapshot row : valuationMapper.selectList(query.orderByAsc("captured_at").orderByAsc("id"))) {
+            if (row.getDailyPnl() == null) continue;
+            sum = sum.add(row.getDailyPnl());
+            hasValue = true;
+        }
+        if (!hasValue) return new DayPnl(latest.getDailyPnl(), boundaryAt);
+        return new DayPnl(sum, boundaryAt);
     }
 
     private BigDecimal storedPrice(AstAsset asset, LocalDateTime asOf) {

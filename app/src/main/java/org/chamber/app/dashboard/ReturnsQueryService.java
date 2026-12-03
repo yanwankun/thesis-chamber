@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
@@ -14,6 +15,7 @@ import org.chamber.app.ledger.AstCashFlow;
 import org.chamber.app.ledger.AstCashFlowMapper;
 import org.chamber.app.ledger.AstTrade;
 import org.chamber.app.ledger.AstTradeMapper;
+import org.chamber.app.ledger.FinancialDayService;
 import org.chamber.app.valuation.ValHoldingSnapshot;
 import org.chamber.app.valuation.ValHoldingSnapshotMapper;
 import org.chamber.app.valuation.ValValuationSnapshot;
@@ -32,15 +34,18 @@ public class ReturnsQueryService {
     private final AstAssetMapper assetMapper;
     private final AstTradeMapper tradeMapper;
     private final AstCashFlowMapper cashFlowMapper;
+    private final FinancialDayService financialDayService;
     private final ObjectMapper objectMapper;
 
     public ReturnsQueryService(ValValuationSnapshotMapper valuationMapper,
                                ValHoldingSnapshotMapper holdingMapper,
                                AstAssetMapper assetMapper, AstTradeMapper tradeMapper,
-                               AstCashFlowMapper cashFlowMapper, ObjectMapper objectMapper) {
+                               AstCashFlowMapper cashFlowMapper, FinancialDayService financialDayService,
+                               ObjectMapper objectMapper) {
         this.valuationMapper = valuationMapper; this.holdingMapper = holdingMapper;
         this.assetMapper = assetMapper; this.tradeMapper = tradeMapper;
-        this.cashFlowMapper = cashFlowMapper; this.objectMapper = objectMapper;
+        this.cashFlowMapper = cashFlowMapper; this.financialDayService = financialDayService;
+        this.objectMapper = objectMapper;
     }
 
     @Transactional(readOnly = true)
@@ -127,8 +132,12 @@ public class ReturnsQueryService {
                 item.put("currency", "CNY"); item.put("quantity", row.getQuantity());
                 item.put("beginMv", money(beginMv, 2)); item.put("endMv", money(endMv, 2));
                 item.put("buyCash", money(buy, 2)); item.put("sellCash", money(sell, 2));
-                item.put("realizedPnl", "0.00"); item.put("unrealizedPnlChange", money(pnl, 2));
-                item.put("fxPnl", "0.00"); item.put("pnl", money(pnl, 2));
+                // 已实现盈亏/汇兑损益的当日拆分口径尚未实现；返回 null 让前端显示“—”，
+                // 避免用 0 伪装成“无已实现盈亏”误导归因。
+                item.put("realizedPnl", null); item.put("unrealizedPnlChange", money(pnl, 2));
+                item.put("fxPnl", null); item.put("pnl", money(pnl, 2));
+                // 交易时段口径：该标的所属市场当日收盘即结束，与 EOD 结算（provisional）分开。
+                item.put("sessionEnded", isSessionEnded(asset, date));
                 item.put("tradeSummary", trade == null ? Map.of("buyCount", 0, "sellCount", 0, "reverseCount", 0) : trade);
                 items.add(item); sum = sum.add(pnl);
             }
@@ -140,15 +149,20 @@ public class ReturnsQueryService {
             Map<String, Object> others = new LinkedHashMap<>();
             others.put("count", truncated.size());
             others.put("unrealizedPnlChange", sumField(truncated, "unrealizedPnlChange"));
-            others.put("realizedPnl", sumField(truncated, "realizedPnl"));
-            others.put("fxPnl", sumField(truncated, "fxPnl"));
+            others.put("realizedPnl", null);
+            others.put("fxPnl", null);
             others.put("pnl", sumField(truncated, "pnl"));
+            others.put("sessionEnded", truncated.stream().allMatch(row -> Boolean.TRUE.equals(row.get("sessionEnded"))));
             Map<String, Object> bucket = new LinkedHashMap<>();
             bucket.put("bucketStart", date.atStartOfDay());
             bucket.put("periodPnl", money(sum, 2));
             bucket.put("sumItemsPnl", money(sum, 2));
             bucket.put("passed", true);
             bucket.put("provisional", isProvisional(end, date));
+            // 组合级展示：全部标的市场收盘才标“结束”；任一市场仍开市则“进行中”。
+            bucket.put("sessionEnded", items.isEmpty()
+                    ? date.isBefore(LocalDate.now())
+                    : items.stream().allMatch(row -> Boolean.TRUE.equals(row.get("sessionEnded"))));
             bucket.put("items", visible);
             bucket.put("others", others);
             buckets.add(bucket);
@@ -212,8 +226,10 @@ public class ReturnsQueryService {
         int first = Math.min((safePage - 1) * safeSize, rows.size()), last = Math.min(first + safeSize, rows.size());
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("from", from); response.put("to", to); response.put("currency", "CNY");
-        response.put("summary", Map.of("totalPnl", money(totalPnl, 2), "cashFxPnl", "0.00",
-                "assetCount", rows.size(), "identity", attribution.get("identity")));
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("totalPnl", money(totalPnl, 2)); summary.put("cashFxPnl", null);
+        summary.put("assetCount", rows.size()); summary.put("identity", attribution.get("identity"));
+        response.put("summary", summary);
         response.put("items", Map.of("total", rows.size(), "pageNo", safePage, "pageSize", safeSize,
                 "items", rows.subList(first, last)));
         return response;
@@ -272,6 +288,18 @@ public class ReturnsQueryService {
     }
 
     /**
+     * 交易时段是否结束：按标的所属市场的业务日结算点（最后时段收盘）判断，
+     * 与 EOD 快照是否发布无关。7×24 市场结算点为次日 00:00（市场时区），仍视为进行中。
+     */
+    private boolean isSessionEnded(AstAsset asset, LocalDate businessDate) {
+        if (asset == null) return businessDate.isBefore(LocalDate.now());
+        var boundary = financialDayService.settlementForBusinessDate(
+                asset.getMarketCode(), asset.getClassCode(), businessDate).orElse(null);
+        if (boundary == null) return businessDate.isBefore(LocalDate.now());
+        return !boundary.instant().isAfter(Instant.now());
+    }
+
+    /**
      * 只有该财务日的 EOD 快照才视为定型；当前日盘中最新快照是“进行中”口径，可随价格变化。
      */
     private boolean isProvisional(ValValuationSnapshot snapshot, LocalDate businessDate) {
@@ -327,20 +355,24 @@ public class ReturnsQueryService {
                                                   LocalDate to, Long assetId) {
         List<Map<String, Object>> result = new ArrayList<>();
         ValValuationSnapshot previous = null;
+        BigDecimal cumulative = BigDecimal.ZERO;
         for (ValValuationSnapshot current : snapshots) {
             // summary 多取了一天快照（供首日期初值），小时桶只保留 from 起的行。
             if (current.getCapturedAt().toLocalDate().isBefore(from)) {
                 continue;
             }
             boolean firstAfterEod = previous != null && previous.getIsEod() != null && previous.getIsEod() == 1;
-            BigDecimal cashFlow = cashFlowBetween(previous == null ? current.getCapturedAt() : previous.getCapturedAt(),
+            // 快照 dailyPnl 本身就是「该时点相对上一时点的区间盈亏」（ValuationSnapshotService.pathA
+            // = endAsset - beginAsset - externalNetCny，已扣外部净流入），无需再差分或减 cashFlow。
+            // 跨 EOD 的首小时（EOD 快照之后）不单独归因，标 null 由前端显示「跨 EOD」。
+            BigDecimal hourPnl = firstAfterEod || current.getDailyPnl() == null ? null : current.getDailyPnl();
+            // 外部资金 = 该小时区间内的净流入（DEPOSIT - WITHDRAW），非快照的财务日累计值。
+            BigDecimal hourCashFlow = cashFlowBetween(previous == null ? current.getCapturedAt() : previous.getCapturedAt(),
                     current.getCapturedAt());
-            BigDecimal hourPnl = firstAfterEod || previous == null || current.getDailyPnl() == null
-                    || previous.getDailyPnl() == null ? null
-                    : current.getDailyPnl().subtract(previous.getDailyPnl()).subtract(cashFlow);
-            // 纯 0 小时行（无盈亏、无跨 EOD 标记）没有信息量，跳过以避免整页 0.00 噪声；
+            if (hourPnl != null) cumulative = cumulative.add(hourPnl);
+            // 纯 0 小时行（无盈亏、无外部资金、无跨 EOD 标记）没有信息量，跳过以避免整页 0.00 噪声；
             // 快照本身仍保留，市值曲线与对账口径不变。
-            if (hourPnl != null && hourPnl.signum() == 0) {
+            if (hourPnl != null && hourPnl.signum() == 0 && hourCashFlow.signum() == 0) {
                 previous = current;
                 continue;
             }
@@ -348,15 +380,18 @@ public class ReturnsQueryService {
             row.put("bucketStart", current.getCapturedAt().truncatedTo(java.time.temporal.ChronoUnit.HOURS));
             row.put("bucketEnd", current.getCapturedAt().truncatedTo(java.time.temporal.ChronoUnit.HOURS).plusHours(1));
             row.put("businessDate", current.getBusinessDate());
-            row.put("dailyPnl", current.getDailyPnl()); row.put("cumPnl", current.getDailyPnl());
-            row.put("hourPnl", hourPnl); row.put("hasData", true); row.put("preBaseline", false);
+            row.put("dailyPnl", hourPnl); row.put("cumPnl", cumulative);
+            row.put("hourPnl", hourPnl); row.put("netCashFlow", hourCashFlow);
+            row.put("hasData", true); row.put("preBaseline", false);
             result.add(row); previous = current;
         }
         return result;
     }
 
     private Map<String, Object> kpi(List<Map<String, Object>> buckets, String granularity) {
-        List<BigDecimal> values = buckets.stream().map(row -> row.get("dailyPnl"))
+        // HOUR 粒度下桶的区间值在 hourPnl 字段，dailyPnl/cumPnl 存的是累计值，不能对累计值求和。
+        String valueField = "HOUR".equals(granularity) ? "hourPnl" : "dailyPnl";
+        List<BigDecimal> values = buckets.stream().map(row -> row.get(valueField))
                 .filter(Objects::nonNull).map(value -> new BigDecimal(String.valueOf(value))).toList();
         int win = (int) values.stream().filter(value -> value.signum() > 0).count();
         int loss = (int) values.stream().filter(value -> value.signum() < 0).count();
@@ -365,14 +400,17 @@ public class ReturnsQueryService {
         BigDecimal sumProfit = values.stream().filter(value -> value.signum() > 0).reduce(BigDecimal.ZERO, BigDecimal::add);
         BigDecimal sumLoss = values.stream().filter(value -> value.signum() < 0).reduce(BigDecimal.ZERO, BigDecimal::add);
         Map<String, Object> kpi = new LinkedHashMap<>();
-        kpi.put("netCashFlow", "0.00"); kpi.put("totalPnl", money(total, 2));
+        BigDecimal netCashFlow = buckets.stream().map(row -> row.get("netCashFlow"))
+                .filter(Objects::nonNull).map(value -> new BigDecimal(String.valueOf(value)))
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        kpi.put("netCashFlow", money(netCashFlow, 2)); kpi.put("totalPnl", money(total, 2));
         kpi.put("tradingDays", values.size()); kpi.put("winDays", win); kpi.put("lossDays", loss); kpi.put("flatDays", flat);
         kpi.put("winRate", win + loss == 0 ? null : money(BigDecimal.valueOf(win).divide(BigDecimal.valueOf(win + loss), MathContext.DECIMAL64), 6));
         kpi.put("sumProfit", money(sumProfit, 2)); kpi.put("sumLoss", money(sumLoss, 2));
         kpi.put("avgProfit", win == 0 ? null : money(sumProfit.divide(BigDecimal.valueOf(win), MathContext.DECIMAL64), 6));
         kpi.put("avgLoss", loss == 0 ? null : money(sumLoss.divide(BigDecimal.valueOf(loss), MathContext.DECIMAL64), 6));
         kpi.put("profitLossRatio", loss == 0 || sumLoss.signum() == 0 ? null : sumProfit.abs().divide(sumLoss.abs(), 6, RoundingMode.HALF_UP).toPlainString());
-        Optional<Map.Entry<LocalDateTime, BigDecimal>> best = values.isEmpty() ? Optional.empty() : Optional.empty();
+        // bestDay/worstDay/maxDrawdown 前端暂不消费；待净值曲线口径实现后再补齐，当前返回 null。
         kpi.put("bestDay", null); kpi.put("worstDay", null); kpi.put("maxDrawdown", null);
         return kpi;
     }

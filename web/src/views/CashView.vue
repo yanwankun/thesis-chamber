@@ -299,6 +299,8 @@ const accountDialog = reactive<{
   visible: false, editId: null, currency: 'CNY', accountName: '', openingBalance: 0,
   openedAt: '', status: 'ACTIVE', error: '', saving: false
 });
+// 新建账户的幂等键：打开对话框时生成，提交失败重试复用，成功后清空。
+let accountIdempotencyKey = '';
 
 const accounts = computed(() => toArray<Record<string, any>>(accountsResult.value.items));
 const accountGroups = computed(() => {
@@ -665,10 +667,12 @@ function openCreateAccount(): void {
   accountDialog.openedAt = localDateTimeInput();
   accountDialog.status = 'ACTIVE';
   accountDialog.error = '';
+  accountIdempotencyKey = crypto.randomUUID();
 }
 
 function openEditAccount(item: Record<string, any>): void {
   accountDialog.visible = true;
+  accountIdempotencyKey = '';
   accountDialog.editId = Number(item.id);
   accountDialog.currency = String(item.currency ?? 'CNY');
   accountDialog.accountName = String(item.accountName ?? '');
@@ -702,11 +706,12 @@ async function saveAccount(): Promise<void> {
         accountName: accountDialog.accountName.trim(),
         openingBalance: accountDialog.openingBalance,
         openedAt: accountDialog.openedAt
-      }, crypto.randomUUID());
+      }, accountIdempotencyKey);
       notifyLedgerRefreshed();
     }
     ElMessage.success('现金账户已保存');
     accountDialog.visible = false;
+    accountIdempotencyKey = '';
     await load();
   } catch (error) {
     accountDialog.error = getErrorMessage(error, '保存失败，表单已保留');

@@ -98,8 +98,9 @@ public class KlineBackfillWorker {
         try {
             LocalDateTime watermark = readWatermark();
             LocalDateTime upper = LocalDateTime.now(ZONE).truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+            // 水位整点也要重放一次：进行中估值重启后补发，收盘估值重启后刷新。
             LocalDateTime from = watermark == null
-                    ? upper.minusHours(168) : watermark.plusHours(1);
+                    ? upper.minusHours(168) : watermark;
             boolean completed = true;
             if (!from.isAfter(upper)) {
                 for (LocalDate date = from.toLocalDate(); !date.isAfter(upper.toLocalDate()); date = date.plusDays(1)) {

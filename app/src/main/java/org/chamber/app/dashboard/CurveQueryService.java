@@ -13,12 +13,14 @@ import org.chamber.app.ledger.*;
 import org.chamber.app.market.MktKline;
 import org.chamber.app.market.MktKlineMapper;
 import org.chamber.app.market.TradingSessionRegistry;
+import org.chamber.app.fx.FxRateService;
 import org.chamber.app.valuation.ValHoldingSnapshot;
 import org.chamber.app.valuation.ValHoldingSnapshotMapper;
 import org.chamber.app.valuation.ValValuationSnapshot;
 import org.chamber.app.valuation.ValValuationSnapshotMapper;
 import org.chamber.app.web.BizCode;
 import org.chamber.app.web.BizException;
+import org.chamber.app.market.PriceService;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -35,17 +37,21 @@ public class CurveQueryService {
     private final LedgerCalculationService calculator;
     private final MktKlineMapper klineMapper;
     private final TradingSessionRegistry sessionRegistry;
+    private final PriceService priceService;
+    private final FxRateService fxRateService;
 
     public CurveQueryService(ValValuationSnapshotMapper valuationMapper, ValHoldingSnapshotMapper holdingMapper,
                              AstAssetMapper assetMapper, AstCashAccountMapper accountMapper,
                              AstTradeMapper tradeMapper, AstCashFlowMapper cashFlowMapper,
                              AstLedgerBaselineMapper baselineMapper, LedgerCalculationService calculator,
-                             MktKlineMapper klineMapper, TradingSessionRegistry sessionRegistry) {
+                             MktKlineMapper klineMapper, TradingSessionRegistry sessionRegistry,
+                             PriceService priceService, FxRateService fxRateService) {
         this.valuationMapper = valuationMapper; this.holdingMapper = holdingMapper;
         this.assetMapper = assetMapper; this.accountMapper = accountMapper;
         this.tradeMapper = tradeMapper; this.cashFlowMapper = cashFlowMapper;
         this.baselineMapper = baselineMapper; this.calculator = calculator;
         this.klineMapper = klineMapper; this.sessionRegistry = sessionRegistry;
+        this.priceService = priceService; this.fxRateService = fxRateService;
     }
 
     @Transactional(readOnly = true)
@@ -79,11 +85,13 @@ public class CurveQueryService {
             AstAsset asset = assetMapper.selectById(assetId);
             if (asset == null) throw new BizException(BizCode.NOT_FOUND, "资产不存在");
             response.put("currency", asset.getCurrency());
-            response.put("points", assetPoints(asset.getId(), start, end, bucket));
+            List<Map<String, Object>> assetPointList = assetPoints(asset.getId(), start, end, bucket);
+            appendLiveAssetPoint(assetPointList, asset, bucket);
+            response.put("live", true);
+            response.put("points", assetPointList);
             return response;
         }
         if (grouped) {
-            Set<LocalDateTime> marketTimes = marketValuationTimes(start, end);
             Map<String, Map<String, Object>> series = new LinkedHashMap<>();
             List<ValHoldingSnapshot> holdings = holdingSnapshot(start, end);
             LinkedHashSet<String> currencies = new LinkedHashSet<>();
@@ -94,16 +102,24 @@ public class CurveQueryService {
             for (String currency : currencies) {
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("currency", currency);
-                item.put("points", holdings.stream().noneMatch(row -> currency.equals(row.getPriceCurrency()))
+                List<Map<String, Object>> currencyPointList = holdings.stream().noneMatch(row -> currency.equals(row.getPriceCurrency()))
                         ? cashCurrencyPoints(currency, accounts, start, end, bucket)
-                        : cumulativePoints(currency, start, end, bucket, marketTimes));
+                        : currencyCumulativePoints(currency, accounts, holdings, start, end, bucket);
+                if (holdings.stream().anyMatch(row -> currency.equals(row.getPriceCurrency()))) {
+                    appendLiveCurrencyPoint(currencyPointList, currency, accounts, bucket);
+                }
+                item.put("points", currencyPointList);
                 series.put(currency, item);
             }
+            response.put("live", true);
             response.put("series", List.copyOf(series.values()));
             return response;
         }
         response.put("currency", "CNY");
-        response.put("points", cumulativeCnyPoints(start, end, bucket, marketValuationTimes(start, end)));
+        List<Map<String, Object>> cumulativePoints = cumulativeCnyPoints(start, end, bucket, marketValuationTimes(start, end));
+        appendLiveCumulativePnlPoint(cumulativePoints, bucket);
+        response.put("live", true);
+        response.put("points", cumulativePoints);
         return response;
     }
 
@@ -153,15 +169,23 @@ public class CurveQueryService {
         List<ValValuationSnapshot> snapshots = valuationMapper.selectList(new QueryWrapper<ValValuationSnapshot>()
                 .eq("is_current", 1).ge("captured_at", start).le("captured_at", end)
                 .orderByAsc("captured_at").orderByAsc("id"));
+        // 累计盈亏口径与 DashboardService.holdingPnl 对齐：每个时点 = 该时点持仓浮盈亏（Σ floating_pnl，已折 CNY）
+        // + 当前已实现盈亏（Σ realized_pnl × fx）。不再累加 daily_pnl 切片值，避免与「持仓盈亏」卡片口径分叉。
+        List<ValHoldingSnapshot> holdings = holdingSnapshot(start, end);
+        Map<LocalDateTime, BigDecimal> floatingPnlByAt = new HashMap<>();
+        for (ValHoldingSnapshot holding : holdings) {
+            if (holding.getFloatingPnl() == null) continue;
+            floatingPnlByAt.merge(holding.getCapturedAt(), holding.getFloatingPnl(), BigDecimal::add);
+        }
+        BigDecimal realizedPnlCny = realizedPnlCny();
         Map<LocalDateTime, ValValuationSnapshot> byBucket = new TreeMap<>();
         Map<LocalDateTime, BigDecimal> cumulativeByBucket = new HashMap<>();
-        BigDecimal cumulative = BigDecimal.ZERO;
         for (ValValuationSnapshot snapshot : snapshots) {
-            if (snapshot.getDailyPnl() != null) cumulative = cumulative.add(snapshot.getDailyPnl());
             if (marketTimes.contains(snapshot.getCapturedAt())) {
                 LocalDateTime key = bucketStart(snapshot.getCapturedAt(), bucket);
                 byBucket.put(key, snapshot);
-                cumulativeByBucket.put(key, cumulative);
+                BigDecimal floating = floatingPnlByAt.get(snapshot.getCapturedAt());
+                cumulativeByBucket.put(key, floating == null ? null : floating.add(realizedPnlCny));
             }
         }
         List<Map<String, Object>> points = new ArrayList<>();
@@ -178,26 +202,266 @@ public class CurveQueryService {
         }
         return points;
     }
-    private List<Map<String, Object>> cumulativePoints(String currency, LocalDateTime start, LocalDateTime end,
-                                                       String bucket, Set<LocalDateTime> marketTimes) {
+
+    private void appendLiveCumulativePnlPoint(List<Map<String, Object>> points, String bucket) {
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime liveBucket = bucketStart(now, bucket);
+        BigDecimal livePnl = liveHoldingPnlCny(now);
+        if (livePnl == null) return;
+        Map<String, Object> livePoint = point(liveBucket, now, livePnl, null, null, false, null, null);
+        livePoint.put("value", livePnl);
+        livePoint.put("live", true);
+        for (int i = points.size() - 1; i >= 0; i--) {
+            if (liveBucket.equals(points.get(i).get("bucketStart"))) {
+                points.set(i, livePoint);
+                return;
+            }
+        }
+        points.add(livePoint);
+    }
+
+    private BigDecimal liveHoldingPnlCny(LocalDateTime now) {
+        BigDecimal total = BigDecimal.ZERO;
+        boolean complete = false;
+        Map<String, BigDecimal> rates = latestFxCny();
+        for (AstAsset asset : assetMapper.selectList(new QueryWrapper<AstAsset>()
+                .eq("status", "ACTIVE").orderByAsc("id"))) {
+            if ("DISABLED".equals(asset.getFeedStatus())) continue;
+            BigDecimal realized = orZero(asset.getRealizedPnl());
+            BigDecimal fx = currentFx(asset.getCurrency(), now, rates);
+            if (fx != null) total = total.add(realized.multiply(fx));
+            if (asset.getQuantity() == null || asset.getQuantity().signum() <= 0) continue;
+            if (fx == null) return null;
+            try {
+                PriceService.ResolvedPrice price = priceService.resolve(
+                        asset.getMarketCode(), asset.getClassCode(), asset.getSymbol(),
+                        asset.getCurrency(), now, false);
+                total = total.add(asset.getQuantity()
+                        .multiply(price.price().subtract(orZero(asset.getAvgCost()))).multiply(fx));
+                complete = true;
+            } catch (BizException missing) {
+                return null;
+            }
+        }
+        return complete ? total : null;
+    }
+
+    private Map<String, BigDecimal> latestFxCny() {
+        ValValuationSnapshot latest = valuationMapper.selectOne(new QueryWrapper<ValValuationSnapshot>()
+                .eq("is_current", 1).orderByDesc("captured_at").orderByDesc("id").last("LIMIT 1"));
+        return parseFxCny(latest == null ? null : latest.getFxRatesCny());
+    }
+
+    private BigDecimal currentFx(String currency, LocalDateTime now, Map<String, BigDecimal> snapshotRates) {
+        BigDecimal snapshotRate = fxToCny(snapshotRates, currency);
+        if (snapshotRate != null) return snapshotRate;
+        if ("CNY".equalsIgnoreCase(currency)) return BigDecimal.ONE;
+        try {
+            return fxRateService.resolve(currency, now.toLocalDate()).rate();
+        } catch (BizException missing) {
+            return null;
+        }
+    }
+    private void appendLiveAssetPoint(List<Map<String, Object>> points, AstAsset asset, String bucket) {
+        LocalDateTime now = LocalDateTime.now();
+        if (asset.getQuantity() == null || asset.getQuantity().signum() <= 0) return;
+        BigDecimal price;
+        try {
+            price = priceService.resolve(asset.getMarketCode(), asset.getClassCode(), asset.getSymbol(),
+                    asset.getCurrency(), now, false).price();
+        } catch (BizException missing) {
+            return;
+        }
+        appendLivePoint(points, bucket, now, asset.getQuantity().multiply(price), asset.getCurrency(), null);
+    }
+
+    private void appendLiveCurrencyPoint(List<Map<String, Object>> points, String currency,
+                                         List<AstCashAccount> accounts, String bucket) {
+        LocalDateTime now = LocalDateTime.now();
+        BigDecimal currentValue = liveCurrencyValueCny(currency, accounts, now);
+        if (currentValue == null) return;
+        Map<String, Object> previous = null;
+        for (int i = points.size() - 1; i >= 0; i--) {
+            if (points.get(i).get("valueCny") != null) {
+                previous = points.get(i);
+                break;
+            }
+        }
+        if (previous == null) return;
+        BigDecimal previousValue = new BigDecimal(String.valueOf(previous.get("valueCny")));
+        LocalDateTime previousAt = (LocalDateTime) previous.get("capturedAt");
+        BigDecimal externalFlow = externalCnyFlow(accounts, currency, previousAt, now);
+        BigDecimal previousTotal = liveCurrencyValueCny(currency, accounts, previousAt);
+        if (previousTotal == null) return;
+        BigDecimal cumulative = previousValue.add(currentValue)
+                .subtract(previousTotal)
+                .subtract(externalFlow);
+        appendLivePoint(points, bucket, now, cumulative, currency, cumulative);
+    }
+
+    private BigDecimal liveCurrencyValueCny(String currency, List<AstCashAccount> accounts, LocalDateTime now) {
+        BigDecimal total = BigDecimal.ZERO;
+        boolean complete = false;
+        Map<String, BigDecimal> rates = latestFxCny();
+        for (AstAsset asset : assetMapper.selectList(new QueryWrapper<AstAsset>()
+                .eq("status", "ACTIVE").orderByAsc("id"))) {
+            if ("DISABLED".equals(asset.getFeedStatus())
+                    || asset.getQuantity() == null || asset.getQuantity().signum() <= 0
+                    || !currency.equals(asset.getCurrency())) continue;
+            BigDecimal fx = currentFx(currency, now, rates);
+            if (fx == null) return null;
+            try {
+                PriceService.ResolvedPrice price = priceService.resolve(
+                        asset.getMarketCode(), asset.getClassCode(), asset.getSymbol(),
+                        asset.getCurrency(), now, false);
+                total = total.add(asset.getQuantity().multiply(price.price()).multiply(fx));
+                complete = true;
+            } catch (BizException missing) {
+                return null;
+            }
+        }
+        BigDecimal cashFx = currentFx(currency, now, rates);
+        if (cashFx == null) return null;
+        for (AstCashAccount account : accounts) {
+            if (currency.equals(account.getCurrency())) {
+                total = total.add(orZero(account.getBalance()).multiply(cashFx));
+                complete = true;
+            }
+        }
+        return complete ? total : null;
+    }
+
+    private BigDecimal externalCnyFlow(List<AstCashAccount> accounts, String currency,
+                                       LocalDateTime from, LocalDateTime to) {
+        BigDecimal result = BigDecimal.ZERO;
+        for (AstCashAccount account : accounts) {
+            if (!currency.equals(account.getCurrency())) continue;
+            for (AstCashFlow flow : cashFlowMapper.selectList(new QueryWrapper<AstCashFlow>()
+                    .eq("cash_account_id", account.getId()).gt("occurred_at", from)
+                    .le("occurred_at", to).isNull("voided_at").isNull("reverse_of"))) {
+                BigDecimal signed = "DEPOSIT".equals(flow.getType()) ? flow.getAmount()
+                        : "WITHDRAW".equals(flow.getType()) ? flow.getAmount().negate() : BigDecimal.ZERO;
+                result = result.add(signed.multiply(orZero(flow.getFxRate())));
+            }
+        }
+        return result;
+    }
+
+    private void appendLivePoint(List<Map<String, Object>> points, String bucket,
+                                 LocalDateTime now, BigDecimal value, String currency,
+                                 BigDecimal valueCny) {
+        LocalDateTime liveBucket = bucketStart(now, bucket);
+        Map<String, Object> livePoint = point(liveBucket, now, value, null, null, false, currency, null);
+        livePoint.put("live", true);
+        if (valueCny != null) {
+            livePoint.put("valueCny", valueCny);
+            livePoint.put("fxRateToCny", currentFx(currency, now, latestFxCny()));
+        }
+        for (int i = points.size() - 1; i >= 0; i--) {
+            if (liveBucket.equals(points.get(i).get("bucketStart"))) {
+                points.set(i, livePoint);
+                return;
+            }
+        }
+        points.add(livePoint);
+    }
+    /** 已实现盈亏折 CNY 合计：Σ asset.realized_pnl × fxToCny(currency)。与 DashboardService.holdingPnl 同口径。 */
+    private BigDecimal realizedPnlCny() {
+        ValValuationSnapshot latest = valuationMapper.selectOne(new QueryWrapper<ValValuationSnapshot>()
+                .eq("is_current", 1).orderByDesc("captured_at").orderByDesc("id").last("LIMIT 1"));
+        Map<String, BigDecimal> fxCny = latest == null ? Map.of() : parseFxCny(latest.getFxRatesCny());
+        BigDecimal total = BigDecimal.ZERO;
+        for (AstAsset asset : assetMapper.selectList(null)) {
+            BigDecimal realized = orZero(asset.getRealizedPnl());
+            BigDecimal fx = fxToCny(fxCny, asset.getCurrency());
+            if (fx == null) continue;
+            total = total.add(realized.multiply(fx));
+        }
+        return total;
+    }
+
+    /** 快照 fx_rates_cny 为扁平 JSON（{CUR: rate}）；解析失败或缺失的币种不在结果中。 */
+    private Map<String, BigDecimal> parseFxCny(String json) {
+        Map<String, BigDecimal> rates = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        if (json == null || json.isBlank()) return rates;
+        try {
+            Map<?, ?> parsed = new com.fasterxml.jackson.databind.ObjectMapper().readValue(json, Map.class);
+            for (Map.Entry<?, ?> entry : parsed.entrySet()) {
+                try { rates.put(String.valueOf(entry.getKey()).toUpperCase(), new BigDecimal(String.valueOf(entry.getValue()))); }
+                catch (NumberFormatException ignored) { }
+            }
+        } catch (Exception ignored) { }
+        return rates;
+    }
+
+    /** 币种折 CNY 汇率：CNY 恒为 1；外币缺失返回 null。 */
+    private BigDecimal fxToCny(Map<String, BigDecimal> rates, String currency) {
+        if (currency == null) return null;
+        if ("CNY".equalsIgnoreCase(currency)) return BigDecimal.ONE;
+        return rates.get(currency.toUpperCase());
+    }
+    /** 有持仓币种：按「持仓市值(CNY) + 现金余额×汇率」的总市值逐桶算区间盈亏并累加，仅扣除出入金外部流入。 */
+    private List<Map<String, Object>> currencyCumulativePoints(String currency, List<AstCashAccount> allAccounts,
+                                                               List<ValHoldingSnapshot> holdings,
+                                                               LocalDateTime start, LocalDateTime end, String bucket) {
+        List<AstCashAccount> accounts = allAccounts.stream()
+                .filter(account -> currency.equals(account.getCurrency())).toList();
+        Map<LocalDateTime, BigDecimal> holdingValueByAt = new HashMap<>();
+        for (ValHoldingSnapshot holding : holdings) {
+            if (!currency.equals(holding.getPriceCurrency()) || holding.getMarketValue() == null) continue;
+            holdingValueByAt.merge(holding.getCapturedAt(), holding.getMarketValue(), BigDecimal::add);
+        }
         List<ValValuationSnapshot> snapshots = valuationMapper.selectList(new QueryWrapper<ValValuationSnapshot>()
                 .eq("is_current", 1).ge("captured_at", start).le("captured_at", end)
                 .orderByAsc("captured_at").orderByAsc("id"));
-        Map<LocalDateTime, ValValuationSnapshot> byBucket = new TreeMap<>();
+        Map<LocalDateTime, Map<String, Object>> byBucket = new HashMap<>();
+        BigDecimal previousValue = null;
+        LocalDateTime previousAt = null;
+        BigDecimal cumulative = BigDecimal.ZERO;
         for (ValValuationSnapshot snapshot : snapshots) {
-            if (marketTimes.contains(snapshot.getCapturedAt())) {
-                byBucket.put(bucketStart(snapshot.getCapturedAt(), bucket), snapshot);
+            BigDecimal rate = fxRate(snapshot, currency);
+            if (rate == null) continue;
+            BigDecimal holdingValue = holdingValueByAt.getOrDefault(snapshot.getCapturedAt(), BigDecimal.ZERO);
+            BigDecimal balance = BigDecimal.ZERO;
+            for (AstCashAccount account : accounts) {
+                if (account.getOpenedAt().isAfter(snapshot.getCapturedAt())) continue;
+                List<LedgerCalculationService.LedgerEvent> events = cashEvents(account).stream()
+                        .filter(event -> !event.occurredAt().isAfter(snapshot.getCapturedAt())).toList();
+                var state = calculator.replay(events,
+                        Map.of(account.getId(), orZero(account.getOpeningBalance())),
+                        Map.of(account.getId(), account.getOpenedAt()), Map.of());
+                var position = state.cash().get(account.getId());
+                if (position != null) balance = balance.add(position.balance);
             }
+            BigDecimal currentValue = holdingValue.add(balance.multiply(rate));
+            BigDecimal interval = BigDecimal.ZERO;
+            if (previousValue != null) {
+                BigDecimal externalFlow = BigDecimal.ZERO;
+                for (AstCashAccount account : accounts) {
+                    for (AstCashFlow flow : cashFlowMapper.selectList(new QueryWrapper<AstCashFlow>()
+                            .eq("cash_account_id", account.getId()).gt("occurred_at", previousAt)
+                            .le("occurred_at", snapshot.getCapturedAt()).isNull("voided_at")
+                            .isNull("reverse_of"))) {
+                        BigDecimal signed = "DEPOSIT".equals(flow.getType()) ? flow.getAmount()
+                                : "WITHDRAW".equals(flow.getType()) ? flow.getAmount().negate() : BigDecimal.ZERO;
+                        externalFlow = externalFlow.add(signed.multiply(flow.getFxRate()));
+                    }
+                }
+                interval = currentValue.subtract(previousValue).subtract(externalFlow);
+                cumulative = cumulative.add(interval);
+            }
+            Map<String, Object> point = point(bucketStart(snapshot.getCapturedAt(), bucket),
+                    snapshot.getCapturedAt(), cumulative, interval, null,
+                    Integer.valueOf(1).equals(snapshot.getIsEod()), currency, snapshot);
+            point.put("valueCny", cumulative);
+            point.put("fxRateToCny", rate);
+            byBucket.put(bucketStart(snapshot.getCapturedAt(), bucket), point);
+            previousValue = currentValue;
+            previousAt = snapshot.getCapturedAt();
         }
         List<Map<String, Object>> points = new ArrayList<>();
-        for (var bucketStart : buckets(start, end, bucket)) {
-            ValValuationSnapshot snapshot = byBucket.get(bucketStart);
-            points.add(point(bucketStart, snapshot == null ? null : snapshot.getCapturedAt(),
-                    snapshot == null || snapshot.getDailyPnl() == null ? null : snapshot.getDailyPnl(),
-                    snapshot == null || snapshot.getDailyPnl() == null ? null : snapshot.getDailyPnl(),
-                    snapshot == null || snapshot.getNetCashFlow() == null ? null : snapshot.getNetCashFlow(),
-                    snapshot != null && snapshot.getIsEod() != null && snapshot.getIsEod() == 1,
-                    currency, snapshot));
+        for (LocalDateTime at : buckets(start, end, bucket)) {
+            points.add(byBucket.getOrDefault(at, point(at, null, null, null, null, false, currency, null)));
         }
         return points;
     }
@@ -338,11 +602,21 @@ public class CurveQueryService {
                     row.getId(), row.getOccurredAt(), row.getType(), null, row.getCashAccountId(),
                     row.getAmount(), null, null, row.getReverseOf(), row.getVoidedAt(), row.getId()));
         }
+        Set<Long> reverted = revertedBatchIds();
         for (AstLedgerBaseline row : baselineMapper.selectList(new QueryWrapper<AstLedgerBaseline>()
                 .eq("subject_type", "CASH").eq("subject_id", account.getId()).eq("action", "CALIBRATE")
                 .orderByAsc("baseline_at").orderByAsc("id"))) {
+            if (reverted.contains(row.getBatchId())) continue;
+            BigDecimal balance = null;
+            try {
+                balance = new BigDecimal(new com.fasterxml.jackson.databind.ObjectMapper()
+                        .readTree(row.getAfterJson()).path("balance").asText());
+            } catch (Exception ignored) {
+                // 校准后余额缺失时跳过该锚点，避免对 null 调 setScale 抛 NPE。
+                continue;
+            }
             events.add(new LedgerCalculationService.LedgerEvent(LedgerCalculationService.LedgerEvent.CASH_ANCHOR,
-                    row.getId(), row.getBaselineAt(), "ANCHOR", null, row.getSubjectId(), null, null,
+                    row.getId(), row.getBaselineAt(), "ANCHOR", null, row.getSubjectId(), null, balance,
                     null, null, null, row.getId()));
         }
         return events;

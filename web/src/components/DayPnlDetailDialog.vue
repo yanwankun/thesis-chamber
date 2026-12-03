@@ -58,7 +58,7 @@
           <table class="data">
             <thead>
               <tr>
-                <th>标的</th><th>期初市值</th><th>期末市值</th><th>买入</th><th>卖出</th><th>汇兑</th><th>盈亏</th>
+                <th>标的</th><th>期初市值</th><th>期末市值</th><th>买入</th><th>卖出</th><th>汇兑</th><th>盈亏</th><th>状态</th>
               </tr>
             </thead>
             <tbody>
@@ -73,9 +73,12 @@
                 <td class="num">{{ formatMoney(item.sellCash) }}</td>
                 <td class="num">{{ formatMoney(item.fxPnl) }}</td>
                 <td class="num" :class="pnlClass(item.pnl)">{{ formatMoney(item.pnl) }}</td>
+                <td class="session-status" :class="{ ended: item.sessionEnded === true }">
+                  {{ item.sessionEnded === true ? '结束' : '进行中' }}
+                </td>
               </tr>
               <tr v-if="!items.length">
-                <td colspan="7" class="empty">当日暂无持仓分项</td>
+                <td colspan="8" class="empty">当日暂无持仓分项</td>
               </tr>
             </tbody>
           </table>
@@ -257,6 +260,15 @@ function pnlClass(value: unknown): string {
   display: block;
   color: var(--ink-3);
   font-size: 11px;
+}
+
+.session-status {
+  color: #976206;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.session-status.ended {
+  color: #3c637f;
 }
 
 .dialog-footer-note {

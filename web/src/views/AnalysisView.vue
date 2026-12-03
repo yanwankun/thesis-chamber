@@ -73,22 +73,31 @@
             <span class="section-kicker">{{ selectedRangeLabel }}</span>
             <h2>{{ chartTitle }}</h2>
           </div>
-          <div class="trend-total">
-            <span>区间合计</span>
-            <strong class="num" :class="pnlClass(periodPnl)">{{ signedMoney(periodPnl) }}</strong>
-          </div>
         </div>
 
-        <div v-if="chartRows.length" class="bar-scroll">
+        <div v-if="chartSlots.length" class="bar-scroll">
           <div class="bar-chart" :style="{ minWidth: chartMinWidth }">
+            <div class="bar-axis" aria-hidden="true">
+              <div class="bar-axis-plot">
+                <span
+                  v-for="tick in axisTicks"
+                  :key="tick.label"
+                  class="bar-axis-tick num"
+                  :style="{ top: tick.top }"
+                >{{ tick.label }}</span>
+              </div>
+            </div>
+            <div class="bar-grid" aria-hidden="true">
+              <span v-for="tick in axisTicks" :key="'grid-' + tick.label" :style="{ top: tick.top }"></span>
+            </div>
             <div
-              v-for="(row, index) in chartRows"
+              v-for="(row, index) in chartSlots"
               :key="row.key"
               class="bar-item"
               :title="row.tooltip"
             >
-              <span class="bar-tooltip num" :class="pnlClass(row.value)">
-                {{ compactMoney(row.value) }}
+              <span v-if="row.value != null" class="bar-tooltip num" :class="pnlClass(row.value)">
+                {{ signedMoney(row.value) }}
               </span>
               <div class="bar-plot">
                 <span class="bar-zero"></span>
@@ -106,6 +115,11 @@
         <div v-else class="panel-empty">
           <strong>所选区间还没有可用的收益时点</strong>
           <span>扩大时间范围，或查看下方今日小时数据。</span>
+        </div>
+
+        <div class="chart-total-row">
+          <span>区间合计</span>
+          <strong class="num" :class="pnlClass(periodPnl)">{{ signedMoney(periodPnl) }}</strong>
         </div>
 
         <div class="trend-foot">
@@ -239,8 +253,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Refresh } from '@element-plus/icons-vue';
+import { ApiError } from '../api/client';
 import { assetApi, dashboardApi } from '../api/endpoints';
 import {
   errorMessage as getErrorMessage,
@@ -296,6 +311,8 @@ const periodResult = ref<Record<string, any>>({});
 const hourlyResult = ref<Record<string, any>>({});
 const assetResult = ref<Record<string, any>>({});
 let loadSequence = 0;
+let retryTimer: number | null = null;
+let retryRequested = false;
 
 const selectedRangeLabel = computed(() =>
   RANGE_OPTIONS.find(item => item.value === selectedRange.value)?.label ?? '')
@@ -307,7 +324,7 @@ const hourlyRawRows = computed(() =>
   toArray<Record<string, any>>(toRecord(hourlyResult.value.buckets).items))
 ;
 const assetRawRows = computed(() =>
-  toArray<Record<string, any>>(toRecord(toRecord(assetResult.value.items).items)))
+  toArray<Record<string, any>>(toRecord(assetResult.value.items).items))
 ;
 
 function toNumberOrNull(value: unknown): number | null {
@@ -359,13 +376,47 @@ const chartRows = computed<ChartRow[]>(() => periodRows.value
   .filter(row => row.value != null)
 );
 
+/* 多日视图保留完整日期槽位：有数据的柱落在真实日期上，缺失日期只留空位（不补零）。
+   TODAY 视图仍只画有快照的小时，不虚构休市时点。 */
+const chartSlots = computed<ChartRow[]>(() => {
+  if (selectedRange.value === 'TODAY') return chartRows.value;
+  const byDate = new Map(chartRows.value.map(row => [String(row.key).slice(0, 10), row]));
+  const range = rangeQuery();
+  const cursor = new Date(range.from + 'T00:00:00');
+  const end = new Date(range.to + 'T00:00:00');
+  const slots: ChartRow[] = [];
+  while (!Number.isNaN(cursor.getTime()) && cursor <= end) {
+    const date = localDate(cursor);
+    const actual = byDate.get(date);
+    slots.push(actual ?? {
+      key: date,
+      label: chartLabel(date + 'T00:00:00'),
+      fullLabel: formatDate(date + 'T00:00:00'),
+      value: null,
+      tooltip: `${date} · 无收益数据`
+    });
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return slots;
+});
+
 const periodPnl = computed(() => chartRows.value.reduce((sum, row) => sum + (row.value ?? 0), 0));
 const bestRow = computed(() => chartRows.value.reduce<ChartRow | null>(
   (best, row) => best == null || (row.value ?? 0) > (best.value ?? 0) ? row : best, null));
 const worstRow = computed(() => chartRows.value.reduce<ChartRow | null>(
   (worst, row) => worst == null || (row.value ?? 0) < (worst.value ?? 0) ? row : worst, null));
 const maxAbsPnl = computed(() => Math.max(1, ...chartRows.value.map(row => Math.abs(row.value ?? 0))));
-const chartMinWidth = computed(() => Math.max(620, chartRows.value.length * 34) + 'px');
+// 纵轴取“整洁”上限，柱高与刻度共用同一分母，避免刻度和图形错位。
+const axisMax = computed(() => {
+  const magnitude = Math.pow(10, Math.floor(Math.log10(maxAbsPnl.value)));
+  const step = magnitude / 2;
+  return Math.ceil(maxAbsPnl.value / step) * step;
+});
+const axisTicks = computed(() => [1, 0.5, 0, -0.5, -1].map(ratio => ({
+  label: compactMoney(axisMax.value * ratio),
+  top: (50 - ratio * 50) + '%'
+})));
+const chartMinWidth = computed(() => Math.max(620, chartSlots.value.length * 34) + 'px');
 const chartTitle = computed(() =>
   selectedRange.value === 'TODAY' ? '今日收益节奏' : `${selectedRangeLabel.value}收益节奏`);
 const chartCaption = computed(() =>
@@ -373,13 +424,15 @@ const chartCaption = computed(() =>
 
 function barHeight(value: number | null): string {
   if (value == null || value === 0) return '2px';
-  return Math.max(4, Math.abs(value) / maxAbsPnl.value * 46) + '%';
+  return Math.max(1, Math.abs(value) / axisMax.value * 50) + '%';
 }
 
 function shouldShowLabel(index: number): boolean {
-  if (chartRows.value.length <= 12) return true;
-  const step = Math.ceil(chartRows.value.length / 10);
-  return index % step === 0 || index === chartRows.value.length - 1;
+  const row = chartSlots.value[index];
+  if (!row || row.value == null) return false;
+  if (chartSlots.value.length <= 12) return true;
+  const step = Math.ceil(chartSlots.value.length / 10);
+  return index % step === 0 || index === chartSlots.value.length - 1;
 }
 
 const hourlyRows = computed<HourRow[]>(() => {
@@ -473,8 +526,35 @@ function pnlClass(value: unknown): string {
   return parsed > 0 ? 'positive' : 'negative';
 }
 
+function shouldRetry(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  return !error.isSessionError && (error.httpStatus === 0 || error.httpStatus >= 500);
+}
+
+function retryNow(): void {
+  if (!retryRequested || document.visibilityState !== 'visible') return;
+  if (retryTimer !== null) {
+    window.clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  void load();
+}
+
+function scheduleRetry(): void {
+  if (retryTimer !== null || document.visibilityState === 'hidden') return;
+  retryTimer = window.setTimeout(() => {
+    retryTimer = null;
+    void load();
+  }, 5000);
+}
+
 async function load(): Promise<void> {
   const sequence = ++loadSequence;
+  retryRequested = false;
+  if (retryTimer !== null) {
+    window.clearTimeout(retryTimer);
+    retryTimer = null;
+  }
   const range = rangeQuery();
   const granularity = selectedRange.value === 'TODAY' ? 'HOUR' : 'DAY';
   loading.value = true;
@@ -494,6 +574,10 @@ async function load(): Promise<void> {
   } catch (error) {
     if (sequence === loadSequence) {
       errorMessage.value = getErrorMessage(error, '分析数据加载失败');
+      if (shouldRetry(error)) {
+        retryRequested = true;
+        scheduleRetry();
+      }
     }
   } finally {
     if (sequence === loadSequence) loading.value = false;
@@ -506,6 +590,16 @@ watch(selectedRange, () => {
 
 onMounted(() => {
   void load();
+});
+
+document.addEventListener('visibilitychange', retryNow);
+
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', retryNow);
+  if (retryTimer !== null) {
+    window.clearTimeout(retryTimer);
+    retryTimer = null;
+  }
 });
 </script>
 
@@ -750,19 +844,21 @@ onMounted(() => {
   line-height: 1.35;
 }
 
-.trend-total {
-  display: grid;
-  justify-items: end;
-  gap: 4px;
+.chart-total-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 8px;
 }
 
-.trend-total span {
+.chart-total-row span {
   color: var(--ink-3);
   font-size: 11px;
 }
 
-.trend-total strong {
-  font-size: 20px;
+.chart-total-row strong {
+  font-size: 18px;
 }
 
 .bar-scroll {
@@ -773,11 +869,58 @@ onMounted(() => {
 }
 
 .bar-chart {
+  --plot-top: 44px;
+  --plot-bottom: 22px;
+  position: relative;
   display: flex;
   align-items: flex-end;
   gap: 5px;
   height: 220px;
   padding: 20px 8px 0;
+}
+
+.bar-axis {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  display: grid;
+  grid-template-rows: 18px 154px 22px;
+  flex: 0 0 58px;
+  width: 58px;
+  background: var(--panel);
+}
+
+.bar-axis-plot {
+  position: relative;
+  grid-row: 2;
+  border-right: 1px solid var(--rule);
+}
+
+.bar-axis-tick {
+  position: absolute;
+  right: 7px;
+  transform: translateY(-50%);
+  color: var(--ink-3);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.bar-grid {
+  position: absolute;
+  top: var(--plot-top);
+  right: 8px;
+  bottom: var(--plot-bottom);
+  left: 66px;
+  pointer-events: none;
+}
+
+.bar-grid span {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--rule);
+  opacity: 0.55;
 }
 
 .bar-item {
@@ -790,7 +933,13 @@ onMounted(() => {
 }
 
 .bar-tooltip {
+  position: relative;
+  z-index: 3;
   opacity: 0;
+  align-self: start;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--sheet);
   text-align: center;
   font-size: 10px;
   transition: opacity 0.15s ease;
@@ -1152,14 +1301,16 @@ onMounted(() => {
     align-items: flex-start;
   }
 
-  .trend-total strong {
+  .chart-total-row strong {
     font-size: 16px;
   }
 
   .bar-chart {
+    --plot-top: 42px;
     height: 200px;
   }
 
+  .bar-axis,
   .bar-item {
     grid-template-rows: 18px 136px 22px;
   }

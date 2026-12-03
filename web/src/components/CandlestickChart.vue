@@ -34,13 +34,14 @@
 
       <!-- 双轴模式：左轴价格，右轴持仓市值（CNY）；仅 K 线时价格保持在右侧 -->
       <line v-if="hasSecondary" class="axis-line" :x1="plotLeft" :x2="plotLeft" :y1="plotTop" :y2="plotBottom" />
-      <line class="axis-line" :x1="plotRight" :x2="plotRight" :y1="plotTop" :y2="plotBottom" />
+
       <line class="axis-line" :x1="plotLeft" :x2="plotRight" :y1="plotBottom" :y2="plotBottom" />
 
       <g
         v-for="item in plotted"
         :key="item.key"
         class="candle"
+        :class="{ 'candle-live': item.raw.live === true }"
         @click.stop="handleBarClick(item.raw)"
       >
         <line
@@ -57,8 +58,42 @@
           :width="item.width"
           :height="Math.max(1, Math.abs(item.closeY - item.openY))"
           :fill="item.color"
+          :stroke="item.color"
+          stroke-width="1"
           opacity="0.88"
         />
+        <g v-if="item.raw.live === true" class="live-flag" pointer-events="none">
+          <circle :cx="item.x" :cy="item.closeY" r="6.5" class="live-halo" />
+          <circle :cx="item.x" :cy="item.closeY" r="3.2" class="live-dot" />
+          <text
+            :x="item.x"
+            :y="Math.min(item.highY, item.closeY) - 10"
+            text-anchor="middle"
+          >实时</text>
+        </g>
+      </g>
+
+      <!-- 最新价/收盘价：虚线横线 + 右轴价签（交易中显示实时价，休市显示最后收盘） -->
+      <g
+        v-if="lastPriceInfo && lastPriceInfo.y > plotTop && lastPriceInfo.y < plotBottom"
+        class="last-price-layer"
+        pointer-events="none"
+      >
+        <line :x1="plotLeft" :x2="plotRight" :y1="lastPriceInfo.y" :y2="lastPriceInfo.y" class="last-price-line" />
+        <rect
+          :x="plotRight + 4"
+          :y="lastPriceInfo.y - 10"
+          width="70"
+          height="20"
+          rx="3"
+          :class="lastPriceInfo.up ? 'last-price-tag-up' : 'last-price-tag-down'"
+        />
+        <text
+          :x="plotRight + 39"
+          :y="lastPriceInfo.y + 4"
+          text-anchor="middle"
+          class="last-price-text"
+        >{{ formatAxisPrice(lastPriceInfo.price) }}</text>
       </g>
 
       <!-- 操作标记：从影线端点起引，同桶最多 3 个，其余聚合成 +N -->
@@ -291,14 +326,23 @@ const hasSecondary = computed(() => secondaryRows.value
   }));
 
 const plotLeft = computed(() => (hasSecondary.value ? 64 : 18));
-const plotRight = computed(() => chartWidth.value - (hasSecondary.value ? 86 : 78));
+const plotRight = computed(() => chartWidth.value - (hasSecondary.value ? 100 : 96));
 const plotWidth = computed(() => Math.max(1, plotRight.value - plotLeft.value));
 const plotHeight = plotBottom - plotTop;
-// 可见桶多于 12 根时铺满；不足 12 根时保持最小槽宽并右对齐，确保最新桶贴近右轴。
-const step = computed(() => plotWidth.value / Math.max(visibleRows.value.length, 12));
+/*
+ * 币安式布局：最后一根与右轴之间保留固定像素宽度的“未来”空隙。
+ * 之前按槽位数预留，K 线越少（滚轮放大后）空隙占比越大；改为固定像素后
+ * 空隙宽度恒定，窄屏时按 25% 上限收缩。
+ */
+const RIGHT_GAP_PX = 75;
+const step = computed(() => {
+  const gap = Math.min(RIGHT_GAP_PX, plotWidth.value * 0.25);
+  return Math.max(1, (plotWidth.value - gap) / Math.max(visibleRows.value.length, 12));
+});
 const contentLeft = computed(() => {
+  const gap = Math.min(RIGHT_GAP_PX, plotWidth.value * 0.25);
   const width = step.value * visibleRows.value.length;
-  return plotLeft.value + Math.max(0, plotWidth.value - width);
+  return plotLeft.value + Math.max(0, plotWidth.value - gap - width);
 });
 
 const yForPrice = (price: number): number => {
@@ -517,6 +561,26 @@ const plotted = computed<Candle[]>(() => {
   });
 });
 
+/*
+ * 最新价：取可见最后一根有效收盘（交易中即实时进行中桶）。
+ * up 以相邻前一根收盘为基准，红涨绿跌与应用配色一致。
+ */
+const lastPriceInfo = computed(() => {
+  const rows = visibleRows.value;
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const close = numeric(rows[index], props.closeKey);
+    if (close === null) continue;
+    const prev = index > 0 ? numeric(rows[index - 1], props.closeKey) : null;
+    return {
+      price: close,
+      live: rows[index].live === true,
+      up: prev === null ? true : close >= prev,
+      y: yForPrice(close)
+    };
+  }
+  return null;
+});
+
 const priceTicks = computed(() => {
   if (!bounds.value) return [];
   const count = 5;
@@ -524,6 +588,10 @@ const priceTicks = computed(() => {
     const ratio = index / (count - 1);
     const value = bounds.value!.max - ratio * (bounds.value!.max - bounds.value!.min);
     return { value, y: plotTop + ratio * plotHeight };
+  }).filter(tick => {
+    // 最新价标签附近的刻度让位，避免重叠。
+    const current = lastPriceInfo.value;
+    return !current || Math.abs(tick.y - current.y) > 13;
   });
 });
 
@@ -875,4 +943,85 @@ onBeforeUnmount(() => {
 .tooltip-secondary {
   fill: #e3c9a3 !important;
 }
+/* 进行中桶：空心体 + 虚线影线，配合呼吸点与「实时」标签，与已收盘实心桶区分。 */
+.last-price-layer .last-price-line {
+  stroke: #9aa19a;
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+}
+
+.last-price-layer .last-price-tag-up {
+  fill: #ae3529;
+}
+
+.last-price-layer .last-price-tag-down {
+  fill: #2e6350;
+}
+
+.last-price-layer .last-price-text {
+  fill: #fffdf6;
+  font-size: 11px;
+  font-weight: 600;
+}
+.candle.candle-live rect {
+  fill: #f6f5ef;
+  stroke-width: 1.4;
+  stroke-dasharray: 4 3;
+  opacity: 1;
+}
+
+.candle.candle-live line {
+  stroke-dasharray: 3 3;
+  opacity: 0.75;
+}
+
+.live-flag text {
+  font-size: 10px;
+  font-weight: 600;
+  fill: #b45309;
+}
+
+.live-dot {
+  fill: #d97706;
+  stroke: #fffdf6;
+  stroke-width: 1;
+}
+
+.live-halo {
+  fill: none;
+  stroke: #d97706;
+  stroke-width: 1.2;
+  opacity: 0.7;
+  animation: live-halo-pulse 1.8s ease-out infinite;
+}
+
+@keyframes live-halo-pulse {
+  0% {
+    opacity: 0.7;
+    transform: scale(0.6);
+  }
+
+  70% {
+    opacity: 0;
+    transform: scale(1.6);
+  }
+
+  100% {
+    opacity: 0;
+    transform: scale(1.6);
+  }
+}
+
+.live-halo {
+  transform-box: fill-box;
+  transform-origin: center;
+}
 </style>
+
+
+
+
+
+
+
+

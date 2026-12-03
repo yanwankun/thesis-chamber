@@ -11,14 +11,35 @@
           placeholder="切换标的"
           @change="switchSelectedAsset"
         >
-          <el-option
-            v-for="item in assetOptions"
-            :key="String(item.id)"
-            :label="assetOptionLabel(item)"
-            :value="Number(item.id)"
-          />
+          <el-option-group
+            v-for="group in assetOptionGroups"
+            :key="group.label"
+            :label="group.label"
+          >
+            <el-option
+              v-for="item in group.items"
+              :key="String(item.id)"
+              :label="assetOptionLabel(item)"
+              :value="Number(item.id)"
+            />
+          </el-option-group>
         </el-select>
-        <p>{{ asset.symbol }} · {{ asset.name ?? '—' }}（{{ asset.currency }}）</p>
+        <p>
+          {{ asset.symbol }} · {{ asset.name ?? '—' }}（{{ asset.currency }}）
+          <span v-if="headerPriceText" class="header-price">{{ headerPriceText }}</span>
+          <span
+            v-if="asset.changeRate != null"
+            class="daily-change"
+            :class="changeClass(asset.changeRate)"
+            :title="changeTitle(asset)"
+          >{{ changeText(asset.changeRate) }}</span>
+          <span
+            v-if="liveQuote"
+            class="session-tag"
+            :class="liveQuote.sessionOpen ? 'price-open' : 'price-closed'"
+            :title="String(liveQuote.sessionLabel ?? '')"
+          >{{ liveQuote.sessionOpen ? '交易中' : '休市' }}</span>
+        </p>
       </div>
       <div class="flex">
         <el-button @click="goBack">返回{{ sourceText }}</el-button>
@@ -46,18 +67,18 @@
       </div>
       <CandlestickChart
         v-if="displayMode === 'CANDLE'"
-        :points="bars"
+        :points="displayBars"
         :interval="interval"
         @bar="openOperation"
       />
       <LineChart
           v-else
-          :points="displayMode === 'CLOSE' ? bars : valuationPoints"
+          :points="displayMode === 'CLOSE' ? displayBars : valuationPoints"
           :y-key="displayMode === 'CLOSE' ? 'close' : 'value'"
           @point="openOperation"
         />
       <div class="small muted mt">
-        数据源 {{ kline.source ?? '—' }}；估值时间为快照 capturedAt，K 线时间为 bucketStart；绘图均线不参与对账。
+        数据源 {{ kline.source ?? '—' }}；估值时间为快照 capturedAt，K 线时间为 bucketStart；绘图均线不参与对账。空心虚线 + 橙色呼吸点为实时进行中桶，价格每分钟更新。
       </div>
     </section>
 
@@ -142,7 +163,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import CandlestickChart from '../components/CandlestickChart.vue';
 import EntryDetailDialog from '../components/EntryDetailDialog.vue';
@@ -174,6 +195,8 @@ const sourceText = computed(() => ({
   overview: '总览', assets: '持仓', returns: '收益', catalog: '资产目录', favorites: '我的收藏'
 })[source.value] ?? '来源页');
 const bars = computed(() => toArray<Record<string, any>>(kline.value.bars));
+const liveQuote = ref<Record<string, any> | null>(null);
+let liveTimer: number | null = null;
 const valuationPoints = computed(() => toArray<Record<string, any>>(valuationCurve.value.points));
 const asks = computed(() => toArray<Record<string, any>>(orderBook.value.asks));
 const bids = computed(() => toArray<Record<string, any>>(orderBook.value.bids));
@@ -189,7 +212,87 @@ const orderbookStatus = computed(() => {
   return '数据时间 ' + formatDateTime(orderBook.value.asOf);
 });
 const orderbookEmpty = computed(() => orderBook.value.supported === false ? '不支持五档' : '暂无盘口数据');
+/* 实时报价合并：最后一根未收盘桶就地更新，否则追加一根合成“进行中”桶。 */
+const LIVE_BUCKET_MS: Record<string, number> = {
+  '1H': 3_600_000, '4H': 14_400_000, '1D': 86_400_000,
+  '1M': 30 * 86_400_000, '1Y': 365 * 86_400_000
+};
 
+const displayBars = computed<Record<string, any>[]>(() => {
+  const base = bars.value;
+  const price = Number(liveQuote.value?.price);
+  if (!base.length || !Number.isFinite(price) || price <= 0) return base;
+  // 休市不合成“进行中”桶；最后一根收盘价即最新已知价格。
+  if (liveQuote.value?.sessionOpen !== true) return base;
+  const rows = [...base];
+  const last = rows[rows.length - 1];
+  const capturedAt = liveQuote.value?.capturedAt ?? null;
+  if (last && last.closed === false) {
+    rows[rows.length - 1] = {
+      ...last,
+      close: String(price),
+      high: String(Math.max(Number(last.high ?? price), price)),
+      low: String(Math.min(Number(last.low ?? price), price)),
+      live: true,
+      capturedAt
+    };
+    return rows;
+  }
+  const stepMs = LIVE_BUCKET_MS[interval.value] ?? 3_600_000;
+  const baseTime = Date.parse(String(last?.bucketStart ?? '').replace(' ', 'T'));
+  if (!Number.isFinite(baseTime)) return rows;
+  const next = new Date(baseTime + stepMs);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const bucket = `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}`
+    + ` ${pad(next.getHours())}:${pad(next.getMinutes())}:00`;
+  const prevClose = Number(last?.close ?? price);
+  rows.push({
+    bucketStart: bucket,
+    open: String(prevClose),
+    high: String(Math.max(prevClose, price)),
+    low: String(Math.min(prevClose, price)),
+    close: String(price),
+    volume: null,
+    closed: false,
+    live: true,
+    capturedAt
+  });
+  return rows;
+});
+/** 标题最新价：实时价优先（每分钟刷新），休市回退账本最后有效价。 */
+const headerPriceText = computed(() => {
+  const price = Number(liveQuote.value?.price ?? asset.value.lastPrice);
+  return Number.isFinite(price) && price > 0 ? formatMoney(price) : null;
+});
+/** 日涨跌幅：基准为上一日已收盘日 K close，与目录/收藏一致。 */
+function changeClass(value: string | null): string {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed === 0) return '';
+  return parsed > 0 ? 'pos' : 'neg';
+}
+
+function changeText(value: string | null): string {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return '—';
+  const sign = parsed > 0 ? '+' : '';
+  return sign + parsed.toFixed(2) + '%';
+}
+
+function changeTitle(item: Record<string, any>): string {
+  const close = item.prevClose == null ? '—' : formatMoney(item.prevClose, item.currency);
+  const at = item.prevCloseAt ? formatDateTime(item.prevCloseAt) : '未知时间';
+  return `上日收盘 ${close}；基准时间 ${at}`;
+}
+
+/** 切换下拉按会话状态分组：交易中在上，休市在下。 */
+const assetOptionGroups = computed(() => {
+  const open = assetOptions.value.filter(item => item.sessionOpen === true);
+  const closed = assetOptions.value.filter(item => item.sessionOpen !== true);
+  const groups: Array<{ label: string; items: Record<string, any>[] }> = [];
+  if (open.length) groups.push({ label: '交易中', items: open });
+  if (closed.length) groups.push({ label: '休市', items: closed });
+  return groups;
+});
 function assetOptionLabel(item: Record<string, any>): string {
   return [item.symbol, item.name].filter(Boolean).join(' · ');
 }
@@ -249,10 +352,32 @@ async function load(): Promise<void> {
     operationsResult.value = operationResult;
     valuationCurve.value = valuationResult;
     watchResult.value = watchData;
+    void loadLiveQuote();
   } catch (error) {
     errorMessage.value = getErrorMessage(error, '行情数据加载失败');
   } finally {
     loading.value = false;
+  }
+}
+
+async function loadLiveQuote(): Promise<void> {
+  if (!Number.isFinite(assetId.value) || assetId.value <= 0) return;
+  try {
+    liveQuote.value = toRecord(await marketApi.liveQuote({ assetId: assetId.value }));
+  } catch {
+    // 实时价失败不阻塞主图；下一轮询周期重试。
+  }
+}
+
+function startLivePolling(): void {
+  stopLivePolling();
+  liveTimer = window.setInterval(() => { void loadLiveQuote(); }, 60_000);
+}
+
+function stopLivePolling(): void {
+  if (liveTimer != null) {
+    window.clearInterval(liveTimer);
+    liveTimer = null;
   }
 }
 
@@ -348,6 +473,11 @@ onMounted(() => {
   selectedAssetId.value = Number.isFinite(assetId.value) && assetId.value > 0 ? assetId.value : null;
   void loadAssetOptions();
   void load();
+  startLivePolling();
+});
+
+onBeforeUnmount(() => {
+  stopLivePolling();
 });
 </script>
 
@@ -365,6 +495,47 @@ onMounted(() => {
   width: min(260px, calc(100vw - 64px));
 }
 
+.header-price {
+  margin-left: 8px;
+  font-weight: 600;
+}
+
+.daily-change {
+  margin-left: 8px;
+  font-weight: 600;
+}
+
+.session-tag {
+  margin-left: 8px;
+  padding: 1px 8px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 12px;
+  vertical-align: 2px;
+}
+
+.price-open {
+  color: #2e6350;
+}
+
+.price-closed {
+  color: #8a9088;
+}
+
 .watch-list { display: grid; gap: 8px; }
 .watch-item { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--rule); padding-bottom: 6px; }
 </style>
+
+
+
+
+
+
+
+
+
+
+
+
+
+

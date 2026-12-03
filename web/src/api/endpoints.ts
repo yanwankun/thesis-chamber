@@ -9,7 +9,8 @@ export const assetApi = {
   create: (body: JsonBody) => api.post<Record<string, unknown>>('/assets', body),
   update: (id: number | string, body: JsonBody) => api.put<Record<string, unknown>>('/assets/' + id, body),
   disable: (id: number | string) => api.del<null>('/assets/' + id),
-  catalog: (query: Query = {}) => api.get<Record<string, unknown>>('/catalog', query)
+  catalog: (query: Query = {}) => api.get<Record<string, unknown>>('/catalog', query),
+  saveCatalogOrder: (body: JsonBody) => api.put<Record<string, unknown>>('/catalog/order', body)
 };
 
 export const cashApi = {
@@ -70,7 +71,8 @@ export const ledgerApi = {
 export const marketApi = {
   search: (query: Query) => api.get<Record<string, unknown>>('/market/instruments/search', query),
   kline: (query: Query) => api.get<Record<string, unknown>>('/market/kline', query),
-  orderBook: (query: Query) => api.get<Record<string, unknown>>('/market/orderbook', query)
+  orderBook: (query: Query) => api.get<Record<string, unknown>>('/market/orderbook', query),
+  liveQuote: (query: Query) => api.get<Record<string, unknown>>('/market/live-quote', query)
 };
 
 export const personalApi = {
@@ -110,3 +112,4 @@ export const adminApi = {
   upsertManualFxRate: (code: string, date: string, body: JsonBody) =>
     api.put<Record<string, unknown>>('/admin/fx-rates/' + code + '/' + date, body)
 };
+

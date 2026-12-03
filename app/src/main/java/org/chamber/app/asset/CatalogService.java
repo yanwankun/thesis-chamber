@@ -11,13 +11,17 @@ import java.util.Map;
 import java.util.Objects;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.Set;
+import org.chamber.app.asset.dto.CatalogOrderRequest;
 import org.chamber.app.asset.dto.CatalogResponse;
 import org.chamber.app.asset.dto.DictionaryViewResponse;
 import org.chamber.app.market.MktInstrument;
 import org.chamber.app.market.MktInstrumentMapper;
+import org.chamber.app.market.MktKline;
 import org.chamber.app.market.MktMarket;
+import org.chamber.app.market.MktKlineMapper;
 import org.chamber.app.market.MktMarketMapper;
 import org.chamber.app.market.PriceService;
 import org.chamber.app.market.SysAssetClass;
@@ -26,29 +30,36 @@ import org.chamber.app.market.TradingSessionRegistry;
 import org.chamber.app.web.BizCode;
 import org.chamber.app.web.BizException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /** 025/026：默认目录视图与管理台只读字典视图。 */
 @Service
 public class CatalogService {
     private final MktInstrumentMapper instrumentMapper;
+    private final MktKlineMapper klineMapper;
     private final MktMarketMapper marketMapper;
     private final SysAssetClassMapper classMapper;
     private final AstAssetMapper assetMapper;
     private final PriceService priceService;
     private final TradingSessionRegistry sessions;
+    private final UsrCatalogOrderItemMapper catalogOrderMapper;
 
     public CatalogService(MktInstrumentMapper instrumentMapper,
+                          MktKlineMapper klineMapper,
                           MktMarketMapper marketMapper,
                           SysAssetClassMapper classMapper,
                           AstAssetMapper assetMapper,
                           PriceService priceService,
-                          TradingSessionRegistry sessions) {
+                          TradingSessionRegistry sessions,
+                          UsrCatalogOrderItemMapper catalogOrderMapper) {
         this.instrumentMapper = instrumentMapper;
+        this.klineMapper = klineMapper;
         this.marketMapper = marketMapper;
         this.classMapper = classMapper;
         this.assetMapper = assetMapper;
         this.priceService = priceService;
         this.sessions = sessions;
+        this.catalogOrderMapper = catalogOrderMapper;
     }
 
     public DictionaryViewResponse dictionaryView() {
@@ -77,6 +88,7 @@ public class CatalogService {
 
     public CatalogResponse defaultView(long userId, String q, String type, String state,
                                        String feedStatus, int pageNo, int pageSize) {
+        Map<String, Integer> customOrder = persistedCatalogOrder(userId);
         String normalizedType = normalizeOptional(type);
         if (normalizedType != null && sessions.assetClass(normalizedType).isEmpty()) {
             throw new BizException(BizCode.PARAM_INVALID, "type 不支持: " + type);
@@ -138,7 +150,10 @@ public class CatalogService {
                 .filter(row -> "ALL".equals(normalizedState) || row.item().state().equals(normalizedState))
                 .filter(row -> "ALL".equals(normalizedFeed)
                         || Objects.equals(row.item().feedStatus(), normalizedFeed))
-                .sorted(Comparator.<Row>comparingInt(Row::order).thenComparing(row -> row.sortNo())
+                .sorted(Comparator
+                        .<Row, Integer>comparing(row -> customOrder.getOrDefault(orderKey(row.item()), Integer.MAX_VALUE))
+                        .thenComparingInt(Row::order)
+                        .thenComparing(row -> row.sortNo(), Comparator.naturalOrder())
                         .thenComparing(row -> row.symbol()))
                 .toList();
 
@@ -152,10 +167,72 @@ public class CatalogService {
                 .map(Row::item)
                 .map(this::withLatestPrice)
                 .toList();
+        List<String> orderKeys = persistedCatalogOrderKeys(userId);
         return new CatalogResponse(dictionaryTypes(), items, filtered.size(),
-                new CatalogResponse.CatalogCounts(inUse, available, preview, scoped.size()));
+                new CatalogResponse.CatalogCounts(inUse, available, preview, scoped.size()), orderKeys);
     }
 
+    /** 覆盖保存用户目录顺序；旧记录未出现在请求中时自然移除。 */
+    @Transactional
+    public List<String> saveOrder(long userId, CatalogOrderRequest request) {
+        if (request == null || request.items() == null || request.items().isEmpty()) {
+            throw new BizException(BizCode.PARAM_INVALID, "items 不能为空");
+        }
+        if (request.items().size() > 500) {
+            throw new BizException(BizCode.PARAM_INVALID, "orderKeys 数量超限");
+        }
+        Set<String> unique = new HashSet<>();
+        List<UsrCatalogOrderItem> rows = new ArrayList<>();
+        for (CatalogOrderRequest.Member member : request.items()) {
+            String market = member == null || member.marketCode() == null ? "" : member.marketCode().trim();
+            String symbol = member == null || member.symbol() == null ? "" : member.symbol().trim();
+            if (market.isEmpty() || symbol.isEmpty() || market.length() > 16 || symbol.length() > 32) {
+                throw new BizException(BizCode.PARAM_INVALID, "marketCode/symbol 非法");
+            }
+            if (marketMapper.selectById(market) == null) {
+                throw new BizException(BizCode.PARAM_INVALID, "marketCode 不存在: " + market);
+            }
+            if (!unique.add(orderKey(market, symbol))) {
+                throw new BizException(BizCode.PARAM_INVALID, "目录顺序内标的重复");
+            }
+            UsrCatalogOrderItem row = new UsrCatalogOrderItem();
+            row.setUserId(userId);
+            row.setMarketCode(market);
+            row.setSymbol(symbol);
+            row.setSortNo(rows.size());
+            row.setCreatedAt(LocalDateTime.now());
+            row.setUpdatedAt(LocalDateTime.now());
+            rows.add(row);
+        }
+        catalogOrderMapper.delete(new QueryWrapper<UsrCatalogOrderItem>().eq("user_id", userId));
+        rows.forEach(catalogOrderMapper::insert);
+        return rows.stream().map(row -> orderKey(row.getMarketCode(), row.getSymbol())).toList();
+    }
+
+    private Map<String, Integer> persistedCatalogOrder(long userId) {
+        List<String> keys = persistedCatalogOrderKeys(userId);
+        Map<String, Integer> result = new HashMap<>();
+        for (int i = 0; i < keys.size(); i++) {
+            result.put(keys.get(i), i);
+        }
+        return result;
+    }
+
+    private List<String> persistedCatalogOrderKeys(long userId) {
+        return catalogOrderMapper.selectList(new QueryWrapper<UsrCatalogOrderItem>()
+                        .eq("user_id", userId)
+                        .orderByAsc("sort_no", "id")).stream()
+                .map(row -> orderKey(row.getMarketCode(), row.getSymbol()))
+                .toList();
+    }
+
+    private String orderKey(CatalogResponse.CatalogItem item) {
+        return orderKey(item.marketCode(), item.symbol());
+    }
+
+    private String orderKey(String marketCode, String symbol) {
+        return marketCode + "/" + symbol;
+    }
     private List<CatalogResponse.CatalogType> dictionaryTypes() {
         return dictionaryView().types();
     }
@@ -180,36 +257,74 @@ public class CatalogService {
                 asset == null ? null : asset.getId(), asset == null ? null : asset.getQuantity().toPlainString(),
                 asset == null ? null : asset.getFeedStatus(), priceScale, catalogMiss,
                 fromInstrument ? instrument.getNote() : "目录行缺失，展示回退值",
-                null, null, null, null);
+                null, null, null, null, null, null, null);
     }
 
     /** 只对当前页补最近有效价；allowFetch=false，缺价不阻塞目录，也不会触发外部取价。 */
     private CatalogResponse.CatalogItem withLatestPrice(CatalogResponse.CatalogItem item) {
+        LocalDateTime now = LocalDateTime.now();
         boolean sessionOpen = sessions.resolve(
-                item.marketCode(), item.assetType(), LocalDateTime.now()).open();
+                item.marketCode(), item.assetType(), now).open();
         String lastPrice = null;
         String priceAt = null;
         Boolean priceStale = null;
+        BigDecimal latestPrice = null;
         try {
             PriceService.ResolvedPrice price = priceService.resolve(
                     item.marketCode(), item.assetType(), item.symbol(),
-                    item.currency(), LocalDateTime.now(), false);
+                    item.currency(), now, false);
             int scale = item.priceScale() == null ? 2 : item.priceScale();
-            lastPrice = price.price().setScale(scale, RoundingMode.HALF_UP).toPlainString();
+            latestPrice = price.price();
+            lastPrice = latestPrice.setScale(scale, RoundingMode.HALF_UP).toPlainString();
             priceAt = price.capturedAt() == null ? null : price.capturedAt().toString();
             priceStale = price.stale();
         } catch (BizException missing) {
             // 保持 null，前端显示 —；交易时段状态仍返回。
         }
+
+        // 涨跌幅固定用上一日已收盘日 K 的 close 作为基准；缺失时前端显示 —，不用旧价冒充。
+        String prevClose = null;
+        String prevCloseAt = null;
+        String priceChangeRate = null;
+        MktKline previousDay = previousDailyClose(item, now);
+        if (previousDay != null) {
+            int scale = item.priceScale() == null ? 2 : item.priceScale();
+            prevClose = previousDay.getClose().setScale(scale, RoundingMode.HALF_UP).toPlainString();
+            prevCloseAt = previousDay.getBucketStart().toString();
+            if (latestPrice != null && previousDay.getClose().signum() > 0) {
+                priceChangeRate = latestPrice.subtract(previousDay.getClose())
+                        .divide(previousDay.getClose(), 6, RoundingMode.HALF_UP)
+                        .movePointRight(2)
+                        .setScale(2, RoundingMode.HALF_UP)
+                        .toPlainString();
+            }
+        }
+
         return new CatalogResponse.CatalogItem(
                 item.marketCode(), item.marketName(), item.symbol(), item.name(),
                 item.assetType(), item.displayType(), item.icon(), item.currency(),
                 item.unit(), item.provider(), item.state(), item.assetId(),
                 item.quantity(), item.feedStatus(), item.priceScale(),
                 item.catalogMiss(), item.note(),
-                lastPrice, priceAt, priceStale, sessionOpen);
+                lastPrice, priceAt, priceStale, sessionOpen,
+                prevClose, prevCloseAt, priceChangeRate);
     }
 
+    /**
+     * 取基准日之前的最近已收盘 1D K 线；股票市场可覆盖周末与节假日。
+     */
+    private MktKline previousDailyClose(CatalogResponse.CatalogItem item, LocalDateTime at) {
+        LocalDateTime upper = at.toLocalDate().atStartOfDay();
+        return klineMapper.selectOne(new QueryWrapper<MktKline>()
+                .eq("market_code", item.marketCode())
+                .eq("symbol", item.symbol())
+                .eq("interval_code", "1D")
+                .eq("currency", item.currency())
+                .eq("closed", 1)
+                .lt("bucket_start", upper)
+                .orderByDesc("bucket_start")
+                .last("LIMIT 1"));
+    }
     private CatalogResponse.CatalogMarket toDictionaryMarket(SysAssetClass assetClass, MktMarket market) {
         TradingSessionRegistry.ResolvedSession resolved;
         try {
@@ -283,5 +398,4 @@ public class CatalogService {
         return value == null || value.isBlank() ? null : value.trim().toUpperCase(Locale.ROOT);
     }
 }
-
 

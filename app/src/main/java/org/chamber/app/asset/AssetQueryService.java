@@ -18,9 +18,12 @@ import org.chamber.app.dashboard.PnlDetailService;
 import org.chamber.app.ledger.AstTrade;
 import org.chamber.app.ledger.AstTradeMapper;
 import org.chamber.app.fx.FxRateService;
+import org.chamber.app.market.MktKline;
+import org.chamber.app.market.MktKlineMapper;
 import org.chamber.app.market.MktMarket;
 import org.chamber.app.market.MktMarketMapper;
 import org.chamber.app.market.PriceService;
+import org.chamber.app.market.TradingSessionRegistry;
 import org.chamber.app.web.BizCode;
 import org.chamber.app.web.BizException;
 import org.chamber.portfolio.shared.context.TenantContext;
@@ -41,19 +44,25 @@ public class AssetQueryService {
     private final FxRateService fxRateService;
     private final PnlDetailService pnlDetailService;
     private final AstTradeMapper tradeMapper;
+    private final MktKlineMapper klineMapper;
+    private final TradingSessionRegistry sessions;
 
     public AssetQueryService(AstAssetMapper assetMapper,
                              MktMarketMapper marketMapper,
                              PriceService priceService,
                              FxRateService fxRateService,
                              PnlDetailService pnlDetailService,
-                             AstTradeMapper tradeMapper) {
+                             AstTradeMapper tradeMapper,
+                             MktKlineMapper klineMapper,
+                             TradingSessionRegistry sessions) {
         this.assetMapper = assetMapper;
         this.marketMapper = marketMapper;
         this.priceService = priceService;
         this.fxRateService = fxRateService;
         this.pnlDetailService = pnlDetailService;
         this.tradeMapper = tradeMapper;
+        this.klineMapper = klineMapper;
+        this.sessions = sessions;
     }
 
     @Transactional(readOnly = true)
@@ -145,6 +154,7 @@ public class AssetQueryService {
         Map<String, Object> data = toItem(view);
         data.put("feedStatus", asset.getFeedStatus());
         data.put("klineAvailable", false);
+        applyDailyChange(data, view);
         Map<String, Object> recentEntries = new LinkedHashMap<>();
         recentEntries.put("nextCursor", null);
         recentEntries.put("hasMore", false);
@@ -356,7 +366,47 @@ public class AssetQueryService {
         item.put("floatingPnlRate", view.floatingPnlRate() == null ? null : view.floatingPnlRate().toPlainString());
         item.put("stale", view.stale());
         item.put("status", asset.getStatus());
+        item.put("sessionOpen", resolveSessionOpen(asset));
+        item.put("status", asset.getStatus());
         return item;
+    }
+
+    /**
+     * 日涨跌幅：与目录/收藏口径一致，基准为今天之前的最近已收盘 1D K 线 close。
+     * 缺 K 线历史时 changeRate 保持 null，不用旧快照顶替昨收。
+     */
+    private void applyDailyChange(Map<String, Object> data, PositionView view) {
+        AstAsset asset = view.asset();
+        MktKline previousDay = previousDailyClose(asset);
+        if (previousDay == null) {
+            return;
+        }
+        data.put("prevClose", money6(previousDay.getClose()));
+        data.put("prevCloseAt", previousDay.getBucketStart());
+        if (view.lastPrice() != null && previousDay.getClose().signum() > 0) {
+            data.put("changeRate", view.lastPrice().subtract(previousDay.getClose())
+                    .divide(previousDay.getClose(), 6, RoundingMode.HALF_UP)
+                    .movePointRight(2)
+                    .setScale(2, RoundingMode.HALF_UP)
+                    .toPlainString());
+        }
+    }
+
+    private MktKline previousDailyClose(AstAsset asset) {
+        LocalDateTime upper = LocalDate.now().atStartOfDay();
+        return klineMapper.selectOne(new QueryWrapper<MktKline>()
+                .eq("market_code", asset.getMarketCode())
+                .eq("symbol", asset.getSymbol())
+                .eq("interval_code", "1D")
+                .eq("currency", asset.getCurrency())
+                .eq("closed", 1)
+                .lt("bucket_start", upper)
+                .orderByDesc("bucket_start")
+                .last("LIMIT 1"));
+    }
+
+    private boolean resolveSessionOpen(AstAsset asset) {
+        return sessions.resolve(asset.getMarketCode(), asset.getClassCode(), LocalDateTime.now()).open();
     }
 
     private String unitOf(AstAsset asset, MktMarket market) {
@@ -379,5 +429,7 @@ public class AssetQueryService {
         return value == null ? "0.000000" : value.setScale(6, RoundingMode.HALF_UP).toPlainString();
     }
 }
+
+
 
 

@@ -4,7 +4,7 @@ import java.util.List;
 
 /** GET /catalog 默认视图。 */
 public record CatalogResponse(List<CatalogType> types, List<CatalogItem> items,
-                             long total, CatalogCounts counts) {
+                             long total, CatalogCounts counts, List<String> orderKeys) {
     public record CatalogCounts(long inUse, long available, long preview, long total) {}
     public record CatalogFallback(String timezone, String session, String sessionConfig, String sessionSource) {}
     public record CatalogMarket(String marketCode, String name, String symbolRule, String example,
@@ -18,5 +18,8 @@ public record CatalogResponse(List<CatalogType> types, List<CatalogItem> items,
                               String quantity, String feedStatus, Integer priceScale,
                               boolean catalogMiss, String note,
                               String lastPrice, String priceAt, Boolean priceStale,
-                              Boolean sessionOpen) {}
+                              Boolean sessionOpen,
+                              String prevClose, String prevCloseAt,
+                              String priceChangeRate) {}
 }
+

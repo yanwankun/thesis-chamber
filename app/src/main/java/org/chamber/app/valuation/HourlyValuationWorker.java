@@ -82,15 +82,18 @@ public class HourlyValuationWorker {
     }
 
     /*
-     * 上一小时收盘后再估值：K 线任务默认 HH:05 补数，估值任务错峰到 HH:12。
-     * 这样 hasTradingBar 检查的是 closed=1 的上一整点，避免当前小时 K 线未收盘导致整点被跳过。
+     * 当前小时 HH:12 先发布进行中估值；下一小时 HH:12 用已收盘 K 线刷新同一点。
+     * 这样服务重启错过 HH:12 后，启动补偿也能恢复当前小时数据，而不是等到下一小时才可见。
      */
     @Scheduled(cron = "${market.valuation.hourly-cron:0 12 * * * *}", zone = "Asia/Shanghai")
     @Transactional
     public void hourly() {
-        LocalDateTime valuationHour = LocalDateTime.now().minusHours(1)
+        LocalDateTime currentHour = LocalDateTime.now()
                 .truncatedTo(java.time.temporal.ChronoUnit.HOURS);
-        boolean accepted = taskLock.tryRun(() -> publish(valuationHour, false));
+        boolean accepted = taskLock.tryRun(() -> {
+            publish(currentHour, false);
+            publish(currentHour.minusHours(1), false);
+        });
         if (!accepted) {
             log.info("hourly valuation skipped: another valuation task holds the lock");
         }
@@ -133,7 +136,7 @@ public class HourlyValuationWorker {
             try {
                 List<AstAsset> assets = assetMapper.selectList(new QueryWrapper<AstAsset>()
                         .eq("status", "ACTIVE").orderByAsc("id"));
-                assets = assets.stream().filter(item -> "ACTIVE".equals(item.getFeedStatus())).toList();
+                assets = assets.stream().filter(item -> !"DISABLED".equals(item.getFeedStatus())).toList();
                 List<AstCashAccount> accounts = accountMapper.selectList(new QueryWrapper<AstCashAccount>()
                         .orderByAsc("id"));
                 if (assets.isEmpty() && accounts.isEmpty()) {
@@ -167,7 +170,7 @@ public class HourlyValuationWorker {
         try {
             List<AstAsset> assets = assetMapper.selectList(new QueryWrapper<AstAsset>()
                     .eq("status", "ACTIVE").orderByAsc("id"));
-            assets = assets.stream().filter(item -> "ACTIVE".equals(item.getFeedStatus())).toList();
+            assets = assets.stream().filter(item -> !"DISABLED".equals(item.getFeedStatus())).toList();
             List<AstCashAccount> accounts = accountMapper.selectList(new QueryWrapper<AstCashAccount>()
                     .orderByAsc("id"));
             if (assets.isEmpty() && accounts.isEmpty()) return;
@@ -209,13 +212,27 @@ public class HourlyValuationWorker {
     private boolean hasTradingBar(List<AstAsset> assets,
                                   List<LedgerCalculationService.LedgerEvent> events,
                                   List<AstCashAccount> accounts, LocalDateTime hour) {
+        return hasHourlyBar(assets, events, accounts, hour, true);
+    }
+
+    private boolean hasAnyHourlyBar(List<AstAsset> assets,
+                                    List<LedgerCalculationService.LedgerEvent> events,
+                                    List<AstCashAccount> accounts, LocalDateTime hour) {
+        return hasHourlyBar(assets, events, accounts, hour, false);
+    }
+
+    private boolean hasHourlyBar(List<AstAsset> assets,
+                                 List<LedgerCalculationService.LedgerEvent> events,
+                                 List<AstCashAccount> accounts, LocalDateTime hour, boolean closedOnly) {
         var state = replayUntil(events, accounts, hour.plusHours(1).minusNanos(1));
         for (AstAsset asset : assets) {
             var position = state.assets().get(asset.getId());
             if (position == null || position.quantity.signum() <= 0) continue;
-            if (klineMapper.selectCount(new QueryWrapper<MktKline>()
+            QueryWrapper<MktKline> query = new QueryWrapper<MktKline>()
                     .eq("market_code", asset.getMarketCode()).eq("symbol", asset.getSymbol())
-                    .eq("interval_code", "1H").eq("bucket_start", hour).eq("closed", 1)) > 0) {
+                    .eq("interval_code", "1H").eq("bucket_start", hour);
+            if (closedOnly) query.eq("closed", 1);
+            if (klineMapper.selectCount(query) > 0) {
                 return true;
             }
         }
@@ -262,7 +279,7 @@ public class HourlyValuationWorker {
     private void publishUser(long userId, LocalDateTime requestedAt, boolean eodOnly) {
         List<AstAsset> assets = assetMapper.selectList(new QueryWrapper<AstAsset>()
                 .eq("status", "ACTIVE").orderByAsc("id"));
-        assets = assets.stream().filter(item -> "ACTIVE".equals(item.getFeedStatus())).toList();
+        assets = assets.stream().filter(item -> !"DISABLED".equals(item.getFeedStatus())).toList();
         List<AstCashAccount> accounts = accountMapper.selectList(new QueryWrapper<AstCashAccount>()
                 .orderByAsc("id"));
         if (assets.isEmpty() && accounts.isEmpty()) {
@@ -288,17 +305,26 @@ public class HourlyValuationWorker {
                 return;
             }
         }
+        boolean currentHourly = !eodOnly
+                && (capturedAt.equals(LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.HOURS))
+                || capturedAt.equals(LocalDateTime.now().minusHours(1)
+                .truncatedTo(java.time.temporal.ChronoUnit.HOURS)));
         if (valuationMapper.selectCount(new QueryWrapper<ValValuationSnapshot>()
-                .eq("captured_at", capturedAt)) > 0) {
+                .eq("captured_at", capturedAt)) > 0 && !currentHourly) {
             return;
         }
         var events = events(userId);
-        if (!eodOnly && !hasTradingBar(assets, events, accounts,
+        if (!eodOnly && !hasAnyHourlyBar(assets, events, accounts,
                 capturedAt.truncatedTo(java.time.temporal.ChronoUnit.HOURS))) return;
         var state = replayUntil(events, accounts, capturedAt);
         List<AstAsset> valuedAssets = assetsAt(assets, state);
         if (!eodOnly && valuedAssets.stream().noneMatch(item -> item.getQuantity().signum() > 0)) return;
-        valuationService.buildAndPublish(userId, 0L, capturedAt, valuedAssets, accounts, events, state);
+        int attempt = valuationMapper.selectList(new QueryWrapper<ValValuationSnapshot>()
+                .eq("user_id", userId).eq("captured_at", capturedAt).eq("batch_id", 0L))
+                .stream().map(ValValuationSnapshot::getAttemptNo).max(Integer::compareTo).orElse(-1) + 1;
+        var bundle = valuationService.buildCandidate(userId, 0L, attempt, capturedAt,
+                valuedAssets, accounts, events, state);
+        valuationService.publishCandidate(bundle.valuation(), bundle.holdings());
         if (eodOnly) {
             markEod(capturedAt, eodBusinessDate);
         }

@@ -44,7 +44,10 @@
       <div class="chart-head">
         <div class="chart-heading">
           <h3>{{ chartTitle }}</h3>
-          <p>{{ chartSubtitle }}</p>
+          <p>
+            {{ chartSubtitle }}
+            <span v-if="hasLivePoint" class="live-legend"><i />实时估算</span>
+          </p>
         </div>
         <div class="chart-controls">
           <div class="control-seg" role="group" aria-label="时间区间">
@@ -116,6 +119,7 @@
       <div v-if="!loading && curveCoverage.total" class="chart-data-note" role="status">
         <span>{{ curveCoverage.valid }} / {{ curveCoverage.total }} 个时点有估值</span>
         <span v-if="curveCoverage.valid < curveCoverage.total">缺失时段以虚线延续</span>
+        <span v-if="hasLivePoint" class="chart-live-note">最新点未定型，仅作为当前估算</span>
       </div>
       <div v-if="loading" class="chart-loading" role="status">正在加载走势…</div>
       <div v-else-if="chartErrorMessage" class="chart-loading chart-error" role="alert">{{ chartErrorMessage }}</div>
@@ -180,14 +184,14 @@
           <h3>当日盈亏拆解</h3>
           <span class="small muted">
             <template v-if="pnlBucket.provisional === true">
-              昨日收盘 → {{ formatDateTime(summary.asOf) }} · 进行中
+              昨日收盘 → {{ formatDateTime(summary.asOf) }} · {{ pnlBucket.sessionEnded === true ? '结束' : '进行中' }}
             </template>
             <template v-else>财务日 {{ formatDate(pnlBucket.bucketStart) }} · 已日结</template>
           </span>
         </div>
         <div class="table-scroll">
           <table class="data">
-            <thead><tr><th>标的</th><th>期初市值</th><th>期末市值</th><th>买入</th><th>卖出</th><th>汇兑</th><th>盈亏</th></tr></thead>
+            <thead><tr><th>标的</th><th>期初市值</th><th>期末市值</th><th>买入</th><th>卖出</th><th>汇兑</th><th>盈亏</th><th>状态</th></tr></thead>
             <tbody>
               <tr v-for="item in pnlItems" :key="String(item.assetId)">
                 <td>{{ item.symbol }}</td>
@@ -197,8 +201,11 @@
                 <td class="num">{{ formatMoney(item.sellCash) }}</td>
                 <td class="num">{{ formatMoney(item.fxPnl) }}</td>
                 <td class="num" :class="pnlClass(item.pnl)">{{ formatMoney(item.pnl) }}</td>
+                <td class="session-status" :class="{ ended: item.sessionEnded === true }">
+                  {{ item.sessionEnded === true ? '结束' : '进行中' }}
+                </td>
               </tr>
-              <tr v-if="!pnlItems.length"><td colspan="7" class="empty">当日暂无分项</td></tr>
+              <tr v-if="!pnlItems.length"><td colspan="8" class="empty">当日暂无分项</td></tr>
             </tbody>
           </table>
         </div>
@@ -206,7 +213,9 @@
           <span>服务端分项合计 {{ formatMoney(pnlBucket.sumItemsPnl) }} · 区间盈亏 {{ formatMoney(pnlBucket.periodPnl) }}</span>
           <span>
             {{ pnlBucket.passed === true ? '口径通过' : '口径不通过' }}
-            <span v-if="pnlBucket.provisional === true" class="provisional-badge">进行中</span>
+            <span class="provisional-badge" :class="{ ended: pnlBucket.sessionEnded === true }">
+              {{ pnlBucket.sessionEnded === true ? '结束' : '进行中' }}
+            </span>
           </span>
         </div>
       </div>
@@ -221,43 +230,45 @@
         </div>
       </div>
         <div class="calendar-head">
-          <el-button size="small" @click="shiftCalendarWindow(-35)">前 5 周</el-button>
+          <el-button size="small" @click="shiftCalendarMonth(-1)">上个月</el-button>
           <strong class="calendar-title">{{ calendarTitle }}</strong>
-          <el-button size="small" :disabled="!canCalendarNext" @click="shiftCalendarWindow(35)">后 5 周</el-button>
+          <el-button size="small" :disabled="!canCalendarNext" @click="shiftCalendarMonth(1)">下个月</el-button>
         </div>
         <div class="calendar-weekdays" aria-hidden="true">
           <span v-for="weekday in CALENDAR_WEEKDAYS" :key="weekday">{{ weekday }}</span>
         </div>
         <div class="calendar-grid">
-          <button
-            v-for="cell in calendarCells"
-            :key="localDate(cell.date)"
-            type="button"
-            class="calendar-cell"
-            :class="calendarCellClass(cell)"
-            :disabled="cell.pnl === undefined"
-            :title="calendarCellTitle(cell)"
-            :aria-label="calendarCellTitle(cell) + ' ' + localDate(cell.date)"
-            @click="openCalendarDay(cell)"
-          >
-            <div class="calendar-day">
-              <i
-                v-if="cell.pnl !== undefined"
-                class="status-dot"
-                :class="cell.provisional ? 'provisional' : 'final'"
-                aria-hidden="true"
-              />
-              <span class="small">{{ cell.label }}</span>
-              <span
-                v-if="cell.badge"
-                class="calendar-badge"
-                :class="{ rest: !cell.isStatutoryHoliday, holiday: cell.isStatutoryHoliday }"
-              >{{ cell.badge }}</span>
-            </div>
-            <strong v-if="cell.pnl !== undefined" class="num" :class="pnlClass(cell.pnl)">
-              {{ formatMoney(cell.pnl) }}
-            </strong>
-          </button>
+          <template v-for="cell in calendarCells" :key="cell.key">
+            <span v-if="cell.placeholder" class="calendar-blank" aria-hidden="true"></span>
+            <button
+              v-else
+              type="button"
+              class="calendar-cell"
+              :class="calendarCellClass(cell)"
+              :disabled="cell.pnl === undefined"
+              :title="calendarCellTitle(cell)"
+              :aria-label="calendarCellTitle(cell) + ' ' + localDate(cell.date)"
+              @click="openCalendarDay(cell)"
+            >
+              <div class="calendar-day">
+                <i
+                  v-if="cell.pnl !== undefined"
+                  class="status-dot"
+                  :class="cell.provisional ? 'provisional' : 'final'"
+                  aria-hidden="true"
+                />
+                <span class="small">{{ cell.label }}</span>
+                <span
+                  v-if="cell.badge"
+                  class="calendar-badge"
+                  :class="{ rest: !cell.isStatutoryHoliday, holiday: cell.isStatutoryHoliday }"
+                >{{ cell.badge }}</span>
+              </div>
+              <strong v-if="cell.pnl !== undefined" class="num" :class="pnlClass(cell.pnl)">
+                {{ formatMoney(cell.pnl) }}
+              </strong>
+            </button>
+          </template>
       </div>
     </section>
 
@@ -268,23 +279,21 @@
           <div class="small muted">按市值折算人民币，占比合计 100%</div>
         </div>
         <div class="dist-head">
-          <button type="button" class="dist-toggle" :aria-expanded="distOpen ? 'true' : 'false'" @click="toggleDist">
-            <svg viewBox="0 0 44 44" aria-hidden="true">
-              <circle cx="22" cy="22" r="18" fill="none" stroke="#E6E8DF" stroke-width="6" />
-              <circle v-for="seg in miniSegments" :key="seg.key" cx="22" cy="22" :r="MINI_R" fill="none"
-                :stroke="seg.tone" stroke-width="6" :stroke-dasharray="seg.dash" :stroke-dashoffset="seg.off"
-                :transform="'rotate(-90 22 22)'" />
-            </svg>
-            <span class="dist-toggle-txt">
-              <b>{{ distOpen ? '收起分布' : '展开分布' }}</b>
-              <span>{{ distMiniSub }}</span>
-            </span>
-          </button>
-          <RouterLink class="dist-detail-btn" to="/assets">查看持仓明细</RouterLink>
+          <div class="control-seg dist-switch" role="group" aria-label="持仓分布展示方式">
+            <button type="button" :aria-pressed="distView === 'chart'" @click="setDistView('chart')">
+              <PieChart class="dist-switch-icon" />
+              <span>图表</span>
+            </button>
+            <button type="button" :aria-pressed="distView === 'list'" @click="setDistView('list')">
+              <Menu class="dist-switch-icon" />
+              <span>列表</span>
+            </button>
+          </div>
+          <RouterLink class="dist-action" to="/assets">查看持仓明细</RouterLink>
         </div>
       </div>
 
-      <div v-if="distOpen && distRows.length" class="dist-viz" :class="{ dim: Boolean(hoverKey) }">
+      <div v-if="distView === 'chart' && distRows.length" class="dist-viz" :class="{ dim: Boolean(hoverKey) }">
         <div class="dv-ring">
           <svg viewBox="0 0 216 216" role="img" aria-label="持仓市值分布">
             <circle v-for="seg in ringSegments" :key="seg.key" class="seg" :class="{ on: seg.key === hoverKey }"
@@ -316,13 +325,15 @@
         </div>
       </div>
 
-      <div class="table-scroll" @mouseleave="distOpen && setHover(null)">
+      <div v-else-if="distView === 'chart'" class="dist-empty">暂无持仓</div>
+
+      <div v-else class="table-scroll dist-table" @mouseleave="setHover(null)">
         <table class="data">
           <thead><tr><th>资产</th><th>市值</th><th>占比</th><th>浮动盈亏</th><th>今日</th></tr></thead>
           <tbody>
             <tr v-for="row in distRows" :key="row.key"
               :class="{ 'dist-row-on': row.key === hoverKey, 'dist-row-off': Boolean(hoverKey) && row.key !== hoverKey }"
-              @mouseenter="distOpen && setHover(row.key)">
+              @mouseenter="setHover(row.key)">
               <td>
                 <div class="dist-name">
                   <i class="dist-dot" :style="{ background: row.tone }" />
@@ -343,8 +354,7 @@
             <tr v-if="!distRows.length"><td colspan="5" class="empty">暂无持仓</td></tr>
           </tbody>
         </table>
-      </div>
-    </section>
+      </div>    </section>
 
     <EntryDetailDialog v-model="entryDialog.visible" :source="entryDialog.source" :id="entryDialog.id" @refreshed="load" />
     <CalibrationDialog v-model="calibrationDialog" @refreshed="load" />
@@ -353,7 +363,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { Menu, PieChart } from '@element-plus/icons-vue';
 import CalibrationDialog from '../components/CalibrationDialog.vue';
 import DayPnlDetailDialog from '../components/DayPnlDetailDialog.vue';
 import EntryDetailDialog from '../components/EntryDetailDialog.vue';
@@ -371,11 +382,12 @@ import {
   toRecord
 } from '../utils/format';
 import { getChineseCalendarMeta, type ChineseCalendarBadge } from '../utils/chineseHolidays';
+import { onLedgerRefreshed } from '../utils/events';
 
 const range = ref('30D');
 const granularity = ref('1H');
 const chartAssetId = ref(0);
-const chartCurrency = ref('CNY');
+const chartCurrency = ref('ALL');
 
 const RANGE_OPTIONS = [
   { value: '7D', label: '7 日' },
@@ -423,7 +435,6 @@ const todayEntriesResult = ref<Record<string, any>>({});
 const operationsResult = ref<Record<string, any>>({});
 const calibrationDialog = ref(false);
 const calendarDialog = reactive({ visible: false, date: '', provisional: false });
-const CALENDAR_DAYS = 35;
 const CALENDAR_WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六'] as const;
 
 function calendarToday(): Date {
@@ -432,14 +443,16 @@ function calendarToday(): Date {
   return date;
 }
 
-/** 固定周日开始、周六结束；默认窗口包含当前周，避免本周后续日期被裁掉。 */
-function calendarCurrentWindowEnd(): Date {
-  const date = calendarToday();
-  date.setDate(date.getDate() + (6 - date.getDay()));
-  return date;
+function calendarMonthStart(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth(), 1);
 }
 
-const calendarWindowEnd = ref(calendarCurrentWindowEnd());
+function calendarMonthEnd(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth() + 1, 0);
+}
+
+/** 收益日历默认展示当前月，替换原来的 35 天滚动窗口。 */
+const calendarMonth = ref(calendarMonthStart(calendarToday()));
 const entryDialog = reactive<{ visible: boolean; source: string; id?: number | null }>({
   visible: false,
   source: 'TRADE',
@@ -513,6 +526,7 @@ const sparseSamples = computed(() => curvePoints.value.filter(item => {
   const raw = item[curveYKey.value];
   return raw !== null && raw !== undefined && raw !== '' && Number.isFinite(Number(raw));
 }).slice(-3));
+const hasLivePoint = computed(() => curvePoints.value.some(item => item.live === true));
 const chartSubtitle = computed(() => {
   if (chartAssetId.value > 0) return '持仓市值 · CNY';
   return '按估值时点折 CNY · 缺失时段以虚线延续';
@@ -521,7 +535,7 @@ const todayEntries = computed(() => toArray<Record<string, any>>(todayEntriesRes
 const todaySummary = computed(() => toRecord(todayEntriesResult.value.summary));
 const pnlBucket = computed(() => toArray<Record<string, any>>(pnlDetail.value.buckets)[0] ?? {});
 /* 当日盈亏 = 当日归因口径（昨日收盘 → 最新时点，剔除出入金），与盈亏拆解卡同源；
-   summary.dailyPnl 是快照切片值（相对上一估值时点），不是当日累计，仅作降级兜底。 */
+   summary.dailyPnl 已统一为同一累计口径，此处仅作接口缺失时的降级兜底。 */
 const dayPnl = computed(() => pnlBucket.value.periodPnl ?? summary.value.dailyPnl);
 const pnlItems = computed(() => toArray<Record<string, any>>(pnlBucket.value.items));
 function pnlClass(value: unknown): string {
@@ -534,7 +548,6 @@ function pnlClass(value: unknown): string {
 const DIST_TONES = ['#E4572E', '#DFA521', '#86A831', '#2FA3A0', '#4FA8D8', '#2E7FD1', '#8B6BB1', '#D96C9B'];
 const DIST_REST_TONE = '#C6C0B1';
 const RING_R = 94; // (216 - 26) / 2 - 1
-const MINI_R = 18; // (44 - 6) / 2 - 1
 
 interface DistRow {
   key: string;
@@ -549,7 +562,8 @@ interface DistRow {
   tone: string;
 }
 
-const distOpen = ref(true);
+type DistView = 'chart' | 'list';
+const distView = ref<DistView>('chart');
 const hoverKey = ref<string | null>(null);
 
 function toNumberOrNull(value: unknown): number | null {
@@ -579,7 +593,6 @@ const distRows = computed<DistRow[]>(() => {
 const distTotalMv = computed(() => distRows.value.reduce((sum, row) => sum + (row.mv ?? 0), 0));
 const distCount = computed(() => distRows.value.reduce((sum, row) => sum + row.count, 0));
 const distTotalWan = computed(() => (distTotalMv.value / 10000).toFixed(2) + ' 万');
-const distMiniSub = computed(() => (distTotalMv.value / 10000).toFixed(2) + ' 万 · ' + distCount.value + ' 只');
 const hoverRow = computed(() => distRows.value.find(row => row.key === hoverKey.value) ?? null);
 
 function buildSegments(rows: Array<{ key: string; share: number | null; tone: string }>,
@@ -602,20 +615,14 @@ function buildSegments(rows: Array<{ key: string; share: number | null; tone: st
 }
 
 const ringSegments = computed(() => buildSegments(distRows.value, RING_R, 1.8));
-const miniSegments = computed(() => {
-  const rows = distRows.value.slice(0, 3).map((row, index) => ({ ...row, tone: DIST_TONES[index] ?? row.tone }));
-  const restShare = distRows.value.slice(3).reduce((sum, row) => sum + (row.share ?? 0), 0);
-  if (restShare > 0.01) rows.push({ ...rows[0], key: '__mini_rest', share: restShare, tone: '#C4C8BA' });
-  return buildSegments(rows, MINI_R, 1.6);
-});
 
 function setHover(key: string | null): void {
   hoverKey.value = key;
 }
 
-function toggleDist(): void {
-  distOpen.value = !distOpen.value;
-  if (!distOpen.value) setHover(null);
+function setDistView(view: DistView): void {
+  distView.value = view;
+  if (view === 'list') setHover(null);
 }
 
 function formatShare(share: number | null): string {
@@ -645,21 +652,20 @@ const runStatus = computed(() => {
   if (failed > 0) return '部分取价失败';
   return catchup === 'DONE' ? '运行正常' : '尚未估值';
 });
-const calendarStart = computed(() => {
-  const date = new Date(calendarWindowEnd.value);
-  date.setDate(date.getDate() - (CALENDAR_DAYS - 1));
-  return date;
-});
+const calendarStart = computed(() => calendarMonthStart(calendarMonth.value));
+const calendarEnd = computed(() => calendarMonthEnd(calendarMonth.value));
 const canCalendarNext = computed(() =>
-  localDate(calendarWindowEnd.value) < localDate(calendarCurrentWindowEnd())
+  calendarMonth.value < calendarMonthStart(calendarToday())
 );
-const calendarTitle = computed(() => {
-  const date = calendarWindowEnd.value;
-  return date.getFullYear() + '年' + (date.getMonth() + 1) + '月';
-});
+const calendarTitle = computed(() =>
+  calendarMonth.value.getFullYear() + '年' + (calendarMonth.value.getMonth() + 1) + '月'
+);
 const calendarCells = computed(() => {
   const start = calendarStart.value;
-  const result: Array<{
+  const end = calendarEnd.value;
+  type Cell = {
+    key: string;
+    placeholder: boolean;
     label: string;
     date: Date;
     weekend: boolean;
@@ -670,7 +676,8 @@ const calendarCells = computed(() => {
     holidayName?: string;
     pnl?: unknown;
     provisional?: boolean;
-  }> = [];
+  };
+  const result: Cell[] = [];
   const asOf = summary.value.asOf ? localDate(new Date(String(summary.value.asOf))) : localDate();
   const daily = new Map<string, Record<string, any>>();
   for (const item of toArray<Record<string, any>>(toRecord(returnsResult.value.buckets).items)) {
@@ -678,26 +685,30 @@ const calendarCells = computed(() => {
     if (!date || date > asOf || item.hasData !== true) continue;
     daily.set(date, item);
   }
-  for (let index = 0; index < CALENDAR_DAYS; index += 1) {
-    const date = new Date(start);
-    date.setDate(start.getDate() + index);
+  const blank = (key: string): Cell => ({
+    key, placeholder: true, label: '', date: new Date(start), weekend: false, future: false,
+    isRestDay: false, isStatutoryHoliday: false, badge: null
+  });
+  // 月历按周日开头补齐前后空位，保持 7 列对齐。
+  for (let index = 0; index < start.getDay(); index += 1) result.push(blank(`blank-before-${index}`));
+  for (let day = 1; day <= end.getDate(); day += 1) {
+    const date = new Date(start.getFullYear(), start.getMonth(), day);
     const holidayMeta = getChineseCalendarMeta(date);
+    const row = daily.get(localDate(date));
     result.push({
-      // 跨月窗口在月交界处显示 M/D，其余只显示日号，避免日期含义歧义。
-      label: index === 0 || date.getDate() === 1
-        ? (date.getMonth() + 1) + '/' + date.getDate()
-        : String(date.getDate()),
-      date: new Date(date),
+      key: localDate(date), placeholder: false, label: String(day), date,
       weekend: date.getDay() === 0 || date.getDay() === 6,
       future: date > calendarToday(),
       isRestDay: holidayMeta.isRestDay,
       isStatutoryHoliday: holidayMeta.isStatutoryHoliday,
       badge: holidayMeta.badge,
       holidayName: holidayMeta.name,
-      pnl: daily.get(localDate(date))?.dailyPnl,
-      provisional: daily.get(localDate(date))?.provisional === true
+      pnl: row?.dailyPnl,
+      provisional: row?.provisional === true
     });
   }
+  const trailing = (7 - result.length % 7) % 7;
+  for (let index = 0; index < trailing; index += 1) result.push(blank(`blank-after-${index}`));
   return result;
 });
 
@@ -737,11 +748,10 @@ function openCalendarDay(cell?: { date: Date; pnl?: unknown; provisional?: boole
   calendarDialog.provisional = cell.provisional === true;
   calendarDialog.visible = true;
 }
-function shiftCalendarWindow(delta: number): void {
-  const next = new Date(calendarWindowEnd.value);
-  next.setDate(next.getDate() + delta);
-  const latest = calendarCurrentWindowEnd();
-  calendarWindowEnd.value = next > latest ? latest : next;
+function shiftCalendarMonth(delta: number): void {
+  const next = new Date(calendarMonth.value.getFullYear(), calendarMonth.value.getMonth() + delta, 1);
+  const latest = calendarMonthStart(calendarToday());
+  calendarMonth.value = next > latest ? latest : next;
 }
 
 async function load(): Promise<void> {
@@ -753,7 +763,7 @@ async function loadOverviewData(): Promise<void> {
   errorMessage.value = '';
   const today = localDate();
   const monthStart = localDate(calendarStart.value);
-  const monthEnd = localDate(calendarWindowEnd.value);
+  const monthEnd = localDate(calendarEnd.value);
   try {
     const [summaryResult, pnlResult, assetsData, returnsData, entriesResult] = await Promise.all([
       dashboardApi.summary(),
@@ -838,7 +848,7 @@ function openCalibration(): void {
   calibrationDialog.value = true;
 }
 
-watch(calendarWindowEnd, () => {
+watch(calendarMonth, () => {
   void loadOverviewData();
 });
 
@@ -846,8 +856,25 @@ watch([chartAssetId, chartCurrency], () => {
   void loadChart();
 });
 
+let unsubscribeLedgerRefresh: (() => void) | null = null;
+let liveChartTimer: number | null = null;
+
 onMounted(() => {
+  unsubscribeLedgerRefresh = onLedgerRefreshed(() => {
+    void load();
+  });
+  liveChartTimer = window.setInterval(() => {
+    if (document.visibilityState === 'visible') void loadChart();
+  }, 60000);
   void load();
+});
+
+onBeforeUnmount(() => {
+  unsubscribeLedgerRefresh?.();
+  if (liveChartTimer !== null) {
+    window.clearInterval(liveChartTimer);
+    liveChartTimer = null;
+  }
 });
 </script>
 
@@ -1109,6 +1136,24 @@ onMounted(() => {
   content: '·';
   margin-right: 8px;
 }
+.chart-live-note {
+  color: #85500f;
+}
+.live-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 8px;
+  color: #85500f;
+  font-size: 11px;
+}
+.live-legend i {
+  width: 7px;
+  height: 7px;
+  border: 1.5px dashed #85500f;
+  border-radius: 50%;
+  background: #fffdf6;
+}
 .chart-help {
   margin-top: 6px;
   color: var(--ink-3);
@@ -1217,6 +1262,11 @@ onMounted(() => {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 6px;
+}
+
+.calendar-blank {
+  min-height: 64px;
+  background: transparent;
 }
 
 .calendar-cell {
@@ -1397,24 +1447,35 @@ onMounted(() => {
   color: #976206;
   font-size: 11px;
 }
+.provisional-badge.ended {
+  background: #e8f0f5;
+  color: #3c637f;
+}
+.session-status {
+  color: #976206;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.session-status.ended {
+  color: #3c637f;
+}
 /* 持仓分布 · 头部操作 */
-.dist-head { display: flex; align-items: center; gap: 10px; flex: none; }
-.dist-toggle {
-  display: flex; align-items: center; gap: 8px; padding: 2px 8px 2px 2px;
-  background: transparent; border: 1px solid transparent; border-radius: 4px; cursor: pointer;
-  transition: border-color .15s ease, background .15s ease;
+.dist-head { display: flex; align-items: center; gap: 8px; flex: none; }
+.dist-switch button { display: inline-flex; align-items: center; gap: 5px; }
+.dist-switch-icon { width: 13px; height: 13px; flex: none; }
+.dist-action {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 11px;
+  border: 1px solid #d9dcd2; border-radius: 3px; background: #fbfbf7; color: #55604f;
+  font-family: inherit; font-size: 12px; line-height: 1; text-decoration: none; cursor: pointer;
+  transition: background-color .16s ease, border-color .16s ease, color .16s ease;
 }
-.dist-toggle:hover { border-color: var(--rule-2); background: #f6f6f0; }
-.dist-toggle[aria-expanded="true"] { border-color: var(--rule-2); background: #f0f1e8; }
-.dist-toggle svg { display: block; width: 40px; height: 40px; flex: none; }
-.dist-toggle-txt { text-align: left; line-height: 1.32; }
-.dist-toggle-txt b { display: block; font-size: 12px; font-weight: 600; color: var(--ink); letter-spacing: .02em; }
-.dist-toggle-txt span { display: block; font-family: "Cascadia Mono", Consolas, monospace; font-size: 11px; color: var(--ink-3); white-space: nowrap; }
-.dist-detail-btn {
-  display: inline-flex; align-items: center; padding: 4px 12px; font-size: 12px; color: var(--ink-2);
-  border: 1px solid var(--rule-2); border-radius: 4px; background: transparent; white-space: nowrap;
+.dist-action:hover { background: #ecefe5; border-color: #c8cdbf; color: #33413b; }
+.dist-action:focus-visible { outline: 2px solid #171a17; outline-offset: 2px; }
+.dist-table { padding: 14px 0 4px; border-top: 1px solid var(--rule); margin-top: 2px; }
+.dist-empty {
+  padding: 42px 0; border-top: 1px solid var(--rule); margin-top: 2px;
+  color: var(--ink-3); font-size: 13px; text-align: center;
 }
-.dist-detail-btn:hover { color: var(--ink); border-color: var(--ink-3); }
 
 /* 持仓分布 · 环形图与图例 */
 .dist-viz {

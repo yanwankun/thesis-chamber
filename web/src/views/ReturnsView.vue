@@ -95,7 +95,7 @@
       <h3 class="mt">归因明细（含汇兑分量）</h3>
       <div class="table-scroll">
         <table class="data">
-          <thead><tr><th>日期</th><th>标的</th><th>已实现</th><th>未实现变化</th><th>汇兑</th><th>合计</th></tr></thead>
+          <thead><tr><th>日期</th><th>标的</th><th>已实现</th><th>未实现变化</th><th>汇兑</th><th>合计</th><th>状态</th></tr></thead>
           <tbody>
             <tr v-for="item in attributionDetailItems" :key="String(item.bucketStart) + String(item.assetId)">
               <td>{{ formatDate(item.bucketStart) }}</td>
@@ -104,8 +104,11 @@
               <td class="num">{{ formatMoney(item.unrealizedPnlChange) }}</td>
               <td class="num">{{ formatMoney(item.fxPnl) }}</td>
               <td class="num" :class="pnlClass(item.pnl)">{{ formatMoney(item.pnl) }}</td>
+              <td class="session-status" :class="{ ended: item.sessionEnded === true }">
+                {{ item.sessionEnded === true ? '结束' : '进行中' }}
+              </td>
             </tr>
-            <tr v-if="!attributionDetailItems.length"><td colspan="6" class="empty">暂无归因明细</td></tr>
+            <tr v-if="!attributionDetailItems.length"><td colspan="7" class="empty">暂无归因明细</td></tr>
           </tbody>
         </table>
       </div>
@@ -131,12 +134,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import MetricCard from '../components/MetricCard.vue';
 import Pager from '../components/Pager.vue';
 import { assetApi, dashboardApi } from '../api/endpoints';
 import { errorMessage as getErrorMessage, formatBoolean, formatDate, formatDateTime, formatMoney, formatPercent, localDate, localDateDaysAgo, toArray, toRecord } from '../utils/format';
+import { onLedgerRefreshed } from '../utils/events';
 
 const route = useRoute();
 
@@ -258,12 +262,21 @@ watch(() => [route.query.from, route.query.to, route.query.view], () => {
   viewMode.value = queryView(route.query.view);
   resetAndLoad();
 });
+let unsubscribeLedgerRefresh: (() => void) | null = null;
+
 onMounted(async () => {
   try {
     assetsResult.value = await assetApi.list({ status: 'ALL', holding: 'ALL', pageNo: 1, pageSize: 200 });
   } catch {
     assetsResult.value = {};
   }
+  unsubscribeLedgerRefresh = onLedgerRefreshed(() => {
+    void load();
+  });
   void load();
+});
+
+onBeforeUnmount(() => {
+  unsubscribeLedgerRefresh?.();
 });
 </script>

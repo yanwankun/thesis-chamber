@@ -12,5 +12,8 @@ public record FavoriteDetailResponse(long id, String name, Integer sortNo, List<
     public record Item(long itemId, String marketCode, String assetType, String symbol,
                        Long assetId, String name, String unit, String currency, String provider,
                        String state, boolean resolved, boolean catalogMiss, Integer sortNo,
-                       String lastPrice, String quantity) {}
+                       String lastPrice,
+                       String prevClose, String prevCloseAt,
+                       String priceChangeRate, String quantity) {}
 }
+

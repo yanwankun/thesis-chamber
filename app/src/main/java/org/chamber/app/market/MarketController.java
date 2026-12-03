@@ -20,11 +20,14 @@ import org.springframework.web.bind.annotation.RestController;
 public class MarketController {
     private final KlineQueryService klineQueryService;
     private final OrderBookQueryService orderBookQueryService;
+    private final LiveQuoteQueryService liveQuoteQueryService;
 
     public MarketController(KlineQueryService klineQueryService,
-                            OrderBookQueryService orderBookQueryService) {
+                            OrderBookQueryService orderBookQueryService,
+                            LiveQuoteQueryService liveQuoteQueryService) {
         this.klineQueryService = klineQueryService;
         this.orderBookQueryService = orderBookQueryService;
+        this.liveQuoteQueryService = liveQuoteQueryService;
     }
 
     @GetMapping("/market/kline")
@@ -38,6 +41,12 @@ public class MarketController {
                 parseNullable(from, "from"), parseNullable(to, "to")));
     }
 
+    /** K 线页实时报价：交易中拉新，休市回退最近有效价。 */
+    @GetMapping("/market/live-quote")
+    @PreAuthorize("hasRole('USER') or hasRole('ADMIN')")
+    public ApiResponse<Object> liveQuote(@RequestParam long assetId) {
+        return ok(liveQuoteQueryService.query(assetId));
+    }
     @GetMapping("/market/orderbook")
     @PreAuthorize("hasRole('USER') or hasRole('ADMIN')")
     public ApiResponse<Object> orderBook(@RequestParam long assetId,
@@ -69,5 +78,6 @@ public class MarketController {
         return ApiResponse.ok(data, traceId == null ? "" : traceId);
     }
 }
+
 
 
