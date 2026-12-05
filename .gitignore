@@ -78,3 +78,7 @@ temp/
 
 # Prelaunch runtime output and database backups
 /prelaunch-acceptance/backups/
+
+# Production env example stays in repo
+.env.prod.example
+
