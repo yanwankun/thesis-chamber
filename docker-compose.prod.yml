@@ -52,6 +52,8 @@ services:
       dockerfile: Dockerfile
     image: thesis-chamber-app:latest
     container_name: thesis-chamber-app
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       mysql:
         condition: service_healthy
@@ -80,6 +82,7 @@ services:
       MARKET_PROVIDERS_CN_ENABLED: ${MARKET_PROVIDERS_CN_ENABLED:-true}
       MARKET_PROVIDERS_CN_SEARCH_ENABLED: ${MARKET_PROVIDERS_CN_SEARCH_ENABLED:-true}
       MARKET_PROVIDERS_CRYPTO_ENABLED: ${MARKET_PROVIDERS_CRYPTO_ENABLED:-false}
+      MARKET_PROVIDERS_CRYPTO_BASE_URL: ${MARKET_PROVIDERS_CRYPTO_BASE_URL:-https://api.binance.com}
       MARKET_PROVIDERS_CRYPTO_PROXY_HOST: ${MARKET_PROVIDERS_CRYPTO_PROXY_HOST:-}
       MARKET_PROVIDERS_CRYPTO_PROXY_PORT: ${MARKET_PROVIDERS_CRYPTO_PROXY_PORT:-0}
       MARKET_PROVIDERS_GOLD_ENABLED: ${MARKET_PROVIDERS_GOLD_ENABLED:-false}
