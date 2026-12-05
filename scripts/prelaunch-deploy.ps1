@@ -1,4 +1,4 @@
-﻿<#
+<#
 上线前验收任务 157：单机部署、迁移、备份与恢复。
 用法：
   powershell -ExecutionPolicy Bypass -File scripts/prelaunch-deploy.ps1 -Mode Prepare
@@ -130,7 +130,7 @@ function Start-ManagedApp {
         }
     }
 
-    $jar = Get-ChildItem -LiteralPath (Join-Path $ProjectRoot 'app\target') -Filter '*.jar' |
+    $jar = Get-ChildItem -LiteralPath (Join-Path $ProjectRoot 'thesis-chamber-web\target') -Filter '*.jar' |
         Where-Object { $_.Name -notlike '*sources*' } |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not $jar) { throw 'No application jar found. Run Prepare first.' }
@@ -190,7 +190,7 @@ function Invoke-Prepare {
     Stop-ManagedApp
     Push-Location $ProjectRoot
     try {
-        mvn -s .mvn-local-settings.xml -pl app -am package "-DskipTests"
+        mvn -s .mvn-local-settings.xml -pl thesis-chamber-web -am package "-DskipTests"
         if ($LASTEXITCODE -ne 0) { throw 'Maven package failed.' }
         docker compose up -d mysql redis
         if ($LASTEXITCODE -ne 0) { throw 'docker compose up failed.' }
