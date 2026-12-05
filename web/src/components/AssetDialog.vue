@@ -11,7 +11,7 @@
     <template #header>
       <div class="dialog-heading">
         <h2>{{ editId ? '修改资产' : '新增标的' }}</h2>
-        <p>{{ editId ? (feedStatusEditable ? '标的身份不可修改，可维护名称、币种与采集状态' : '标的身份不可修改，可维护名称与币种') : '先搜索主数据，再补充缺失字段' }}</p>
+        <p>{{ editId ? (feedStatusEditable ? '标的身份不可修改，可维护名称、币种与估值参与状态' : '标的身份不可修改，可维护名称与币种') : '先搜索主数据，再补充缺失字段' }}</p>
       </div>
     </template>
 
@@ -110,7 +110,7 @@
           </label>
         </div>
 
-        <p class="supplement-note">标的身份创建后不可修改。新增结果仍为零持仓资产，实际持仓需要继续记一笔买入。</p>
+        <p class="supplement-note">标的身份创建后不可修改。新增结果为零持仓标的；系统启用前已有持仓请在持仓页使用“录入期初持仓”，不要用买入流水补录。</p>
       </section>
     </div>
 
@@ -130,7 +130,7 @@
           <input v-model="form.currency" class="design-input" maxlength="16" placeholder="例如 CNY" />
         </label>
         <label v-if="feedStatusEditable" class="design-field form-wide">
-          <span class="field-label">采集状态</span>
+          <span class="field-label">估值参与状态</span>
           <el-select v-hover-dismiss v-model="form.feedStatus">
             <el-option value="ACTIVE" label="正常" />
             <el-option value="PAUSED" label="暂时关闭" />

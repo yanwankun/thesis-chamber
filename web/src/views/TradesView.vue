@@ -13,8 +13,9 @@
 
     <div class="card filters">
       <el-select v-hover-dismiss v-model="filters.types" clearable placeholder="流水类型" @change="changeType">
-        <el-option value="BUY,SELL,REVERSE,DEPOSIT,WITHDRAW,OPENING" label="全部" />
+        <el-option value="BUY,SELL,OPEN,REVERSE,DEPOSIT,WITHDRAW,OPENING" label="全部" />
         <el-option value="BUY,SELL" label="买卖" />
+        <el-option value="OPEN" label="期初持仓" />
         <el-option value="DEPOSIT,WITHDRAW,OPENING" label="出入金" />
         <el-option value="REVERSE" label="红冲" />
       </el-select>

@@ -114,7 +114,8 @@ public class CalibrationService {
             cashAccounts.add(row);
         }
 
-        String blockedCode = canCalibrate(userId, anchor) ? null : "4027";
+        // 上下文只提供候选数据；是否与当日后续记账冲突，由提交时按所选主体判断。
+        String blockedCode = null;
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("ledgerVersion", String.valueOf(ledgerVersion));
         data.put("baselineAt", anchor);
@@ -125,19 +126,65 @@ public class CalibrationService {
         return data;
     }
 
-    /** 锚点后已有记账（含反向凭证）或当日正额期初开户 → 不可校准。 */
-    public boolean canCalibrate(long userId, LocalDateTime anchor) {
-        boolean tradeExists = !tradeMapper.selectList(new QueryWrapper<AstTrade>()
-                .ge("traded_at", anchor)
-                .and(w -> w.isNull("voided_at").or().isNotNull("voided_at"))).isEmpty();
-        boolean flowExists = !cashFlowMapper.selectList(new QueryWrapper<AstCashFlow>()
-                .ge("occurred_at", anchor)).isEmpty();
-        if (tradeExists || flowExists) {
+    /**
+     * 校准只检查本次所选标的：存在有效交易（含买入、卖出，排除已撤销/反向行）时拒绝。
+     * 其他标的或现金的当日记账不应连带冻结本次校准。
+     */
+    private boolean hasPositionDayConflict(long userId, LocalDateTime anchor,
+                                           List<PositionInput> positions) {
+        if (positions == null || positions.isEmpty()) {
             return false;
         }
-        boolean todayFunded = !accountMapper.selectList(new QueryWrapper<AstCashAccount>()
-                .ge("opened_at", anchor).gt("opening_balance", BigDecimal.ZERO)).isEmpty();
-        return !todayFunded;
+        for (PositionInput input : positions) {
+            if (input == null || input.assetId() == null) {
+                continue;
+            }
+            boolean assetTraded = !tradeMapper.selectList(new QueryWrapper<AstTrade>()
+                    .eq("user_id", userId)
+                    .eq("asset_id", input.assetId())
+                    .ge("traded_at", anchor)
+                    .isNull("voided_at")
+                    .isNull("reverse_of")).isEmpty();
+            if (assetTraded) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 校准只检查本次所选现金账户：存在有效出入金，或当日开户且有正额期初资金时拒绝。
+     * 已撤销/反向成对的流水不再影响账本，也不应阻塞校准。
+     */
+    private boolean hasCashDayConflict(long userId, LocalDateTime anchor,
+                                       List<CashInput> cashAccounts) {
+        if (cashAccounts == null || cashAccounts.isEmpty()) {
+            return false;
+        }
+        for (CashInput input : cashAccounts) {
+            if (input == null || input.cashAccountId() == null) {
+                continue;
+            }
+            AstCashAccount account = accountMapper.selectById(input.cashAccountId());
+            if (account == null || !"ACTIVE".equals(account.getStatus())) {
+                continue;
+            }
+            if (account.getOpenedAt() != null && !account.getOpenedAt().isBefore(anchor)
+                    && account.getOpeningBalance() != null
+                    && account.getOpeningBalance().signum() > 0) {
+                return true;
+            }
+            boolean flowExists = !cashFlowMapper.selectList(new QueryWrapper<AstCashFlow>()
+                    .eq("user_id", userId)
+                    .eq("cash_account_id", input.cashAccountId())
+                    .ge("occurred_at", anchor)
+                    .isNull("voided_at")
+                    .isNull("reverse_of")).isEmpty();
+            if (flowExists) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 064：提交校准，固定同步 200。 */
@@ -163,8 +210,13 @@ public class CalibrationService {
         if (lock == null) {
             throw new BizException(BizCode.NOT_FOUND, "用户不存在");
         }
-        if (!canCalibrate(userId, anchor)) {
-            throw new BizException(BizCode.CALIBRATION_DAY_CONFLICT, "校准当日已有记账");
+        if (hasPositionDayConflict(userId, anchor, request.positions())) {
+            throw new BizException(BizCode.CALIBRATION_DAY_CONFLICT,
+                    "所选标的当日已有交易，不能校准或写入期初持仓");
+        }
+        if (hasCashDayConflict(userId, anchor, request.cashAccounts())) {
+            throw new BizException(BizCode.CALIBRATION_DAY_CONFLICT,
+                    "所选现金账户当日已有出入金，不能校准");
         }
         if (request.ifMatch() != null && !request.ifMatch().isBlank()
                 && !request.ifMatch().replace("\"", "").equals(String.valueOf(lock.getLedgerVersion()))) {

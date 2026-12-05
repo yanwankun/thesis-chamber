@@ -44,7 +44,8 @@ public class CashAccountService {
     public record CreateRequest(String currency, String accountName, BigDecimal openingBalance,
                                 LocalDateTime openedAt) {}
 
-    public record UpdateRequest(String accountName, BigDecimal openingBalance, String status) {}
+    public record UpdateRequest(String accountName, BigDecimal openingBalance, String status,
+            Boolean locked, Boolean hidden) {}
 
     private final AstCashAccountMapper accountMapper;
     private final MktFxCurrencyMapper currencyMapper;
@@ -163,11 +164,22 @@ public class CashAccountService {
         return response(account, fx);
     }
 
-    /** 052：账户列表。按币种序（mkt_fx_currency.sort_no）再按 id 升序；折算缺失返回 null。 */
+    /** 052：账户列表。按币种序（mkt_fx_currency.sort_no）再按 id 升序；折算缺失返回 null。
+     *  普通模式下完全过滤 hidden=true 账户；私密模式下返回全部。 */
     @Transactional(readOnly = true)
     public Map<String, Object> list() {
+        boolean privacy = TenantContext.privacyMode();
         List<AstCashAccount> accounts = accountMapper.selectList(new QueryWrapper<AstCashAccount>()
                 .orderByAsc("id"));
+        if (!privacy) {
+            List<AstCashAccount> visible = new ArrayList<>();
+            for (AstCashAccount item : accounts) {
+                if (!Boolean.TRUE.equals(item.getHidden())) {
+                    visible.add(item);
+                }
+            }
+            accounts = visible;
+        }
         Map<String, Integer> sortNo = new LinkedHashMap<>();
         for (MktFxCurrency currency : currencyMapper.selectList(null)) {
             sortNo.put(currency.getCurrency(), currency.getSortNo() == null ? 999 : currency.getSortNo());
@@ -191,6 +203,19 @@ public class CashAccountService {
     @Transactional
     public Map<String, Object> update(long id, UpdateRequest request) {
         AstCashAccount account = owned(id);
+        // 隐藏/取消隐藏只允许在私密模式下进行（写入层校验，不只靠前端禁用）。
+        boolean targetHidden = request.hidden() != null && request.hidden();
+        boolean targetUnhide = request.hidden() != null && !request.hidden();
+        if ((targetHidden || targetUnhide) && !TenantContext.privacyMode()) {
+            throw new BizException(BizCode.FORBIDDEN, "隐藏状态变更须在私密模式下操作");
+        }
+        // 锁定状态变更在普通模式即可（锁定是保护动作，取消锁定也是显式操作）。
+        if (request.locked() != null) {
+            account.setLocked(request.locked());
+        }
+        if (request.hidden() != null) {
+            account.setHidden(request.hidden());
+        }
         if (request.accountName() != null && !request.accountName().isBlank()) {
             String accountName = request.accountName().trim();
             if (accountName.length() > 32) {
@@ -411,6 +436,109 @@ public class CashAccountService {
         }
     }
 
+
+    /**
+     * 解锁转出：把指定金额从锁定账户转到另一个现金账户。
+     * 绕过锁定校验的合法出账路径；目标账户可为锁定/隐藏/普通账户，但必须是同用户同币种。
+     * 一次事务发布两条 ast_cash_flow（WITHDRAW + DEPOSIT），remark 标记来源，便于追踪。
+     */
+    @Transactional
+    public Map<String, Object> unlockTransfer(String idempotencyKey,
+                                              UnlockTransferRequest request) {
+        long userId = TenantContext.requireUserId();
+        // 私密模式约束：仅私密模式下允许对账户做写入操作。
+        // 但解锁转出作为绕过锁定的显式操作，普通模式也允许使用（只要来源账户可见）。
+        if (request == null || request.fromAccountId() == null
+                || request.toAccountId() == null || request.amount() == null) {
+            throw new BizException(BizCode.PARAM_INVALID, "fromAccountId/toAccountId/amount 必填");
+        }
+        if (request.amount().signum() <= 0) {
+            throw new BizException(BizCode.PARAM_INVALID, "amount 必须 > 0");
+        }
+        requirePrintableKey(idempotencyKey);
+
+        AstCashAccount from = owned(request.fromAccountId());
+        AstCashAccount to = owned(request.toAccountId());
+        if (Boolean.TRUE.equals(from.getHidden()) && !TenantContext.privacyMode()) {
+            throw new BizException(BizCode.NOT_FOUND, "现金账户不存在");
+        }
+        if (Boolean.TRUE.equals(to.getHidden()) && !TenantContext.privacyMode()) {
+            throw new BizException(BizCode.NOT_FOUND, "目标现金账户不存在");
+        }
+        if (!from.getCurrency().equalsIgnoreCase(to.getCurrency())) {
+            throw new BizException(BizCode.PARAM_INVALID, "解锁转出要求同币种账户");
+        }
+        if (from.getBalance().compareTo(request.amount()) < 0) {
+            throw new BizException(BizCode.CASH_INSUFFICIENT, "锁定账户余额不足");
+        }
+        String fromName = from.getAccountName();
+        String toName = to.getAccountName();
+        String remark = (request.remark() == null || request.remark().isBlank())
+                ? "" : request.remark().trim();
+        String outRemark = ("解锁转出 → " + toName + (remark.isEmpty() ? "" : " · " + remark));
+        String inRemark = ("解锁转入 ← " + fromName + (remark.isEmpty() ? "" : " · " + remark));
+
+        // 构造一笔批量：WITHDRAW from + DEPOSIT to，走现有发布管线保证原子性。
+        AstLedgerBatch batch = new AstLedgerBatch();
+        batch.setUserId(userId);
+        batch.setOperation("UNLOCK_TRANSFER");
+        batch.setIdempotencyKey(idempotencyKey.getBytes(StandardCharsets.UTF_8));
+        batch.setRequestHash(sha256(writeJson(request)));
+        batch.setState("PUBLISHED"); batch.setPublishedVersion(0L); batch.setInitialHttpStatus(200);
+        
+        batchMapper.insert(batch);
+
+        // WITHDRAW
+        AstCashFlow outFlow = new AstCashFlow();
+        outFlow.setUserId(userId);
+        outFlow.setCashAccountId(from.getId());
+        outFlow.setType("WITHDRAW");
+        outFlow.setAmount(request.amount());
+        outFlow.setCurrency(from.getCurrency());
+        outFlow.setFxRate(BigDecimal.ONE);
+        outFlow.setFxRateMode("EXACT");
+        outFlow.setCashBalanceAfter(from.getBalance().subtract(request.amount()));
+        outFlow.setOriginBatchId(batch.getId());
+        outFlow.setBatchEntryNo(1);
+        outFlow.setOccurredAt(LocalDateTime.now());
+        outFlow.setRemark(outRemark);
+        cashFlowMapper.insert(outFlow);
+        // DEPOSIT
+        AstCashFlow inFlow = new AstCashFlow();
+        inFlow.setUserId(userId);
+        inFlow.setCashAccountId(to.getId());
+        inFlow.setType("DEPOSIT");
+        inFlow.setAmount(request.amount());
+        inFlow.setCurrency(to.getCurrency());
+        inFlow.setFxRate(BigDecimal.ONE);
+        inFlow.setFxRateMode("EXACT");
+        inFlow.setCashBalanceAfter(to.getBalance().add(request.amount()));
+        inFlow.setOriginBatchId(batch.getId());
+        inFlow.setBatchEntryNo(2);
+        inFlow.setOccurredAt(LocalDateTime.now());
+        inFlow.setRemark(inRemark);
+        cashFlowMapper.insert(inFlow);
+
+        // 更新两边余额（原币），并刷新批次状态。
+        from.setBalance(from.getBalance().subtract(request.amount()));
+        to.setBalance(to.getBalance().add(request.amount()));
+        accountMapper.updateById(from);
+        accountMapper.updateById(to);
+        
+        batchMapper.updateById(batch);
+
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("fromAccountId", from.getId());
+        data.put("toAccountId", to.getId());
+        data.put("amount", money(request.amount()));
+        data.put("fromBalance", money(from.getBalance()));
+        data.put("toBalance", money(to.getBalance()));
+        return data;
+    }
+
+    public record UnlockTransferRequest(Long fromAccountId, Long toAccountId,
+                                        BigDecimal amount, String remark) {}
+
     private boolean hasEffectiveFlows(Long accountId) {
         boolean trades = tradeMapper.selectCount(new QueryWrapper<AstTrade>()
                 .eq("cash_account_id", accountId).isNull("voided_at")) > 0;
@@ -449,6 +577,8 @@ public class CashAccountService {
         data.put("id", account.getId());
         data.put("currency", account.getCurrency());
         data.put("accountName", account.getAccountName());
+        data.put("locked", Boolean.TRUE.equals(account.getLocked()));
+        data.put("hidden", Boolean.TRUE.equals(account.getHidden()));
         data.put("balance", money(account.getBalance()));
         data.put("balanceCny", balanceCny == null ? null : balanceCny.toPlainString());
         data.put("openingBalance", money(account.getOpeningBalance()));

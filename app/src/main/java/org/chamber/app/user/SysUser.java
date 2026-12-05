@@ -21,6 +21,9 @@ public class SysUser {
 
     private String passwordHash;
 
+    /** 二级安全密码 BCrypt 哈希（私密模式凭据，可为 null 表示未设置）。 */
+    private String securityPasswordHash;
+
     /** ADMIN | USER（存库值） */
     private String role;
 
@@ -58,6 +61,8 @@ public class SysUser {
     public void setUsername(String username) { this.username = username; }
     public String getPasswordHash() { return passwordHash; }
     public void setPasswordHash(String passwordHash) { this.passwordHash = passwordHash; }
+    public String getSecurityPasswordHash() { return securityPasswordHash; }
+    public void setSecurityPasswordHash(String securityPasswordHash) { this.securityPasswordHash = securityPasswordHash; }
     public String getRole() { return role; }
     public void setRole(String role) { this.role = role; }
     public String getStatus() { return status; }

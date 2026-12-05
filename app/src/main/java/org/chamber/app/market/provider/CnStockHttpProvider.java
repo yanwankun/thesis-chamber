@@ -9,10 +9,13 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import org.chamber.app.market.MarketDataProvider;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,6 +30,8 @@ public class CnStockHttpProvider implements MarketDataProvider {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final String PROVIDER_NAME = "CnStockHttpProvider";
     private static final String STOCK_TYPE = "STOCK";
+    private static final String INDEX_TYPE = "INDEX";
+    private static final Set<String> SEARCHABLE_TYPES = Set.of(STOCK_TYPE, INDEX_TYPE);
     private static final DateTimeFormatter EAST_MONEY_DATE = DateTimeFormatter.ofPattern("yyyyMMdd");
     private static final ZoneId MARKET_ZONE = ZoneId.of("Asia/Shanghai");
 
@@ -38,6 +43,7 @@ public class CnStockHttpProvider implements MarketDataProvider {
     private final String hkKlineUrl;
     private final String hkIntradayUrl;
     private final String cnKlineFallbackUrl;
+    private final String cnFullHistoryKlineUrl;
     private final String cnHourlyKlineFallbackUrl;
     private final String searchUrl;
     private final String searchToken;
@@ -48,10 +54,12 @@ public class CnStockHttpProvider implements MarketDataProvider {
             @Value("${market.providers.cn.search-enabled:true}") boolean searchEnabled,
             @Value("${market.providers.cn.quote-url:https://qt.gtimg.cn/q=}") String quoteUrl,
             @Value("${market.providers.cn.kline-url:https://push2his.eastmoney.com/api/qt/stock/kline/get}") String klineUrl,
-            @Value("${market.providers.cn.hk-kline-url:https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get?param=}") String hkKlineUrl,
+            @Value("${market.providers.cn.hk-kline-url:https://ifzq.gtimg.cn/appstock/app/kline/kline?param=}") String hkKlineUrl,
             @Value("${market.providers.cn.hk-intraday-url:https://web.ifzq.gtimg.cn/appstock/app/day/query?code=}") String hkIntradayUrl,
-            @Value("${market.providers.cn.kline-fallback-url:https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=}")
+            @Value("${market.providers.cn.kline-fallback-url:https://ifzq.gtimg.cn/appstock/app/kline/kline?param=}")
             String cnKlineFallbackUrl,
+            @Value("${market.providers.cn.full-history-kline-url:https://ifzq.gtimg.cn/appstock/app/fqkline/get?param=}")
+            String cnFullHistoryKlineUrl,
             @Value("${market.providers.cn.hourly-kline-fallback-url:https://ifzq.gtimg.cn/appstock/app/kline/mkline?param=}")
             String cnHourlyKlineFallbackUrl,
             @Value("${market.providers.cn.search-url:https://searchapi.eastmoney.com/api/suggest/get}") String searchUrl,
@@ -65,6 +73,7 @@ public class CnStockHttpProvider implements MarketDataProvider {
         this.hkKlineUrl = hkKlineUrl;
         this.hkIntradayUrl = hkIntradayUrl;
         this.cnKlineFallbackUrl = cnKlineFallbackUrl;
+        this.cnFullHistoryKlineUrl = cnFullHistoryKlineUrl;
         this.cnHourlyKlineFallbackUrl = cnHourlyKlineFallbackUrl;
         this.searchUrl = searchUrl;
         this.searchToken = searchToken;
@@ -82,9 +91,7 @@ public class CnStockHttpProvider implements MarketDataProvider {
             return fallback.searchInstruments(assetType, keyword, limit);
         }
         int safeLimit = Math.min(Math.max(limit, 1), 20);
-        if (keyword == null || keyword.isBlank()
-                || (assetType != null && !assetType.isBlank()
-                && !STOCK_TYPE.equalsIgnoreCase(assetType))) {
+        if (keyword == null || keyword.isBlank() || !isSearchableType(assetType)) {
             return List.of();
         }
         int requestCount = Math.min(Math.max(safeLimit * 3, 10), 50);
@@ -111,41 +118,25 @@ public class CnStockHttpProvider implements MarketDataProvider {
         if (!enabled || !supportsKlineInterval(intervalCode)) {
             return fallback.fetchKline(marketCode, symbol, intervalCode, from, to);
         }
-        if (symbol.endsWith(".HK")) {
-            if ("1D".equals(intervalCode)) {
-                String body = restClient.get()
-                        .uri(hkKlineUrl + toTencentSymbol(symbol) + ",day,,,400,qfq")
-                        .retrieve().body(String.class);
-                return parseTencentDailyKline(intervalCode, body);
-            }
+        Instant effectiveFrom = from == null ? Instant.EPOCH : from;
+        Instant effectiveTo = to == null ? Instant.now() : to;
+        boolean fullHistory = java.time.Duration.between(effectiveFrom, effectiveTo).toDays() > 366;
+        if (symbol.endsWith(".HK") && !"1D".equals(intervalCode)) {
+            // 腾讯港股分钟源只提供其自身保留的近期分时；5M 与 1H 都从真实分钟数据聚合。
             String body = restClient.get()
                     .uri(hkIntradayUrl + toTencentSymbol(symbol))
                     .retrieve().body(String.class);
             return parseTencentHkHourlyKline(intervalCode, body);
         }
-        String secid = toEastMoneySecid(symbol);
-        int klt = "1D".equals(intervalCode) ? 101 : 60;
-        String begin = LocalDate.ofInstant(from, MARKET_ZONE).format(EAST_MONEY_DATE);
-        String end = LocalDate.ofInstant(to, MARKET_ZONE).format(EAST_MONEY_DATE);
-        String limit = "1D".equals(intervalCode) ? "1000" : "10000";
-        try {
-            String body = restClient.get()
-                    .uri(klineUrl + "?secid={secid}&fields1=f1,f2,f3,f4,f5,f6"
-                                    + "&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
-                                    + "&klt={klt}&fqt=1&beg={beg}&end={end}&lmt={limit}",
-                            secid, klt, begin, end, limit)
-                    .retrieve().body(String.class);
-            List<KlineBar> bars = parseKline(intervalCode, body);
-            if (!bars.isEmpty()) {
-                return bars;
-            }
-            log.warn("EastMoney K-line returned no bars, using Tencent fallback: market={}, symbol={}, interval={}",
-                    marketCode, symbol, intervalCode);
-        } catch (RuntimeException failure) {
-            log.warn("EastMoney K-line request failed, using Tencent fallback: market={}, symbol={}, interval={}, reason={}",
-                    marketCode, symbol, intervalCode, failure.getMessage());
+        List<KlineBar> eastMoneyBars = fetchEastMoneyKline(symbol, intervalCode, effectiveFrom, effectiveTo, fullHistory);
+        if (!eastMoneyBars.isEmpty()) {
+            return eastMoneyBars;
         }
-        return fetchTencentMainlandKline(symbol, intervalCode);
+        if (fullHistory && "1D".equals(intervalCode)) {
+            // 腾讯普通日线仅约 320 根；全历史必须走 fqkline 的分页接口，且只使用不复权 day 字段。
+            return fetchTencentFullDailyKline(marketCode, symbol, effectiveFrom, effectiveTo);
+        }
+        return fetchTencentFallbackKline(symbol, intervalCode);
     }
 
     @Override
@@ -175,7 +166,7 @@ public class CnStockHttpProvider implements MarketDataProvider {
         }
     }
 
-    /** 腾讯港股历史数组：[date, open, close, high, low, volume, ...]。 */
+    /** 腾讯不复权日线数组：[date, open, close, high, low, volume, ...]。 */
     List<KlineBar> parseTencentDailyKline(String intervalCode, String body) {
         try {
             JsonNode data = MAPPER.readTree(body).path("data");
@@ -183,10 +174,7 @@ public class CnStockHttpProvider implements MarketDataProvider {
                 return List.of();
             }
             JsonNode instrument = data.elements().next();
-            JsonNode rows = instrument.path("qfqday");
-            if (!rows.isArray()) {
-                rows = instrument.path("day");
-            }
+            JsonNode rows = instrument.path("day");
             if (!rows.isArray()) {
                 return List.of();
             }
@@ -213,7 +201,7 @@ public class CnStockHttpProvider implements MarketDataProvider {
         }
     }
 
-    /** 腾讯港股历史分时：按真实分钟价格与累计成交量聚合为 1H，不使用日线伪造。 */
+    /** 腾讯港股历史分时：按真实分钟价格与累计成交量聚合为 5M/1H，不使用日线伪造。 */
     List<KlineBar> parseTencentHkHourlyKline(String intervalCode, String body) {
         try {
             JsonNode data = MAPPER.readTree(body).path("data");
@@ -225,10 +213,10 @@ public class CnStockHttpProvider implements MarketDataProvider {
             List<KlineBar> bars = new ArrayList<>();
             if (days.isArray() && days.size() > 0 && days.get(0).isObject()) {
                 for (JsonNode day : days) {
-                    appendHkHourlyBars(bars, intervalCode, day.path("date").asText(), day.path("data"));
+                    appendHkIntradayBars(bars, intervalCode, day.path("date").asText(), day.path("data"));
                 }
             } else if (days.isObject()) {
-                appendHkHourlyBars(bars, intervalCode, days.path("date").asText(), days.path("data"));
+                appendHkIntradayBars(bars, intervalCode, days.path("date").asText(), days.path("data"));
             }
             return bars;
         } catch (Exception e) {
@@ -236,7 +224,7 @@ public class CnStockHttpProvider implements MarketDataProvider {
         }
     }
 
-    /** 腾讯 A 股 60 分钟数组：[yyyyMMddHHmm, open, close, high, low, volume, ...]。 */
+    /** 腾讯 A 股分钟数组：[yyyyMMddHHmm, open, close, high, low, volume, ...]。 */
     List<KlineBar> parseTencentHourlyKline(String intervalCode, String body) {
         try {
             JsonNode data = MAPPER.readTree(body).path("data");
@@ -244,7 +232,7 @@ public class CnStockHttpProvider implements MarketDataProvider {
                 return List.of();
             }
             JsonNode instrument = data.elements().next();
-            JsonNode rows = instrument.path("m60");
+            JsonNode rows = instrument.path("5M".equals(intervalCode) ? "m5" : "m60");
             if (!rows.isArray()) {
                 return List.of();
             }
@@ -253,9 +241,9 @@ public class CnStockHttpProvider implements MarketDataProvider {
                 if (!row.isArray() || row.size() < 6) {
                     continue;
                 }
-                LocalDateTime bucketStart = LocalDateTime.parse(
-                        row.get(0).asText(), DateTimeFormatter.ofPattern("yyyyMMddHHmm"))
-                        .truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+                LocalDateTime timestamp = LocalDateTime.parse(
+                        row.get(0).asText(), DateTimeFormatter.ofPattern("yyyyMMddHHmm"));
+                LocalDateTime bucketStart = bucketStart(timestamp, intervalCode);
                 bars.add(new KlineBar(intervalCode,
                         bucketStart.atZone(MARKET_ZONE).toInstant(),
                         new BigDecimal(row.get(1).asText()),
@@ -264,7 +252,8 @@ public class CnStockHttpProvider implements MarketDataProvider {
                         new BigDecimal(row.get(2).asText()),
                         numberOrNull(row.get(5).asText()),
                         row.size() > 7 ? numberOrNull(row.get(7).asText()) : null,
-                        !bucketStart.plusHours(1).isAfter(LocalDateTime.now(MARKET_ZONE))));
+                        !bucketStart.plus("5M".equals(intervalCode) ? java.time.Duration.ofMinutes(5) : java.time.Duration.ofHours(1))
+                                .isAfter(LocalDateTime.now(MARKET_ZONE))));
             }
             return bars;
         } catch (Exception e) {
@@ -287,13 +276,16 @@ public class CnStockHttpProvider implements MarketDataProvider {
                 }
                 LocalDateTime bucketStart = "1D".equals(intervalCode)
                         ? LocalDate.parse(fields[0]).atStartOfDay()
-                        : LocalDateTime.parse(fields[0].replace(" ", "T"))
-                                .truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+                        : bucketStart(LocalDateTime.parse(fields[0].replace(" ", "T")), intervalCode);
                 bars.add(new KlineBar(intervalCode, bucketStart.atZone(MARKET_ZONE).toInstant(),
                         new BigDecimal(fields[1]), new BigDecimal(fields[3]), new BigDecimal(fields[4]),
                         new BigDecimal(fields[2]), numberOrNull(fields[5]),
                         numberOrNull(fields.length > 6 ? fields[6] : null),
-                        bucketStart.toLocalDate().isBefore(LocalDate.now(MARKET_ZONE))));
+                        "1D".equals(intervalCode)
+                                ? bucketStart.toLocalDate().isBefore(LocalDate.now(MARKET_ZONE))
+                                : !bucketStart.plus("5M".equals(intervalCode)
+                                        ? java.time.Duration.ofMinutes(5) : java.time.Duration.ofHours(1))
+                                        .isAfter(LocalDateTime.now(MARKET_ZONE))));
             }
             return bars;
         } catch (Exception e) {
@@ -301,19 +293,130 @@ public class CnStockHttpProvider implements MarketDataProvider {
         }
     }
 
-    private List<KlineBar> fetchTencentMainlandKline(String symbol, String intervalCode) {
+    private List<KlineBar> fetchEastMoneyKline(String symbol, String intervalCode,
+                                               Instant from, Instant to, boolean fullHistory) {
+        String secid = toEastMoneySecid(symbol);
+        int klt = switch (intervalCode) {
+            case "1D" -> 101;
+            case "5M" -> 5;
+            default -> 60;
+        };
+        String begin = LocalDate.ofInstant(from, MARKET_ZONE).format(EAST_MONEY_DATE);
+        String end = LocalDate.ofInstant(to, MARKET_ZONE).format(EAST_MONEY_DATE);
+        String limit = fullHistory ? "1000000" : ("1D".equals(intervalCode) ? "1000" : "10000");
+        try {
+            String body = restClient.get()
+                    .uri(klineUrl + "?secid={secid}&fields1=f1,f2,f3,f4,f5,f6"
+                                    + "&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
+                                    + "&klt={klt}&fqt=0&beg={beg}&end={end}&lmt={limit}",
+                            secid, klt, begin, end, limit)
+                    .retrieve().body(String.class);
+            return parseKline(intervalCode, body);
+        } catch (RuntimeException failure) {
+            log.warn("EastMoney K-line request failed: symbol={}, interval={}, reason={}",
+                    symbol, intervalCode, failure.getMessage());
+            return List.of();
+        }
+    }
+
+    /** 腾讯 fqkline 接口按结束日期分页；只合并 day（不复权），qfqday 不进入 K 线存储。 */
+    private List<KlineBar> fetchTencentFullDailyKline(String marketCode, String symbol,
+                                                     Instant from, Instant to) {
         String tencentSymbol = toTencentSymbol(symbol);
-        boolean daily = "1D".equals(intervalCode);
-        String body = daily
-                ? restClient.get().uri(cnKlineFallbackUrl + tencentSymbol + ",day,,,400,qfq")
-                        .retrieve().body(String.class)
-                : restClient.get().uri(cnHourlyKlineFallbackUrl + tencentSymbol + ",m60,,320")
+        LocalDate startDate = LocalDate.ofInstant(from, MARKET_ZONE);
+        LocalDate endDate = LocalDate.ofInstant(to, MARKET_ZONE);
+        Map<Instant, KlineBar> merged = new LinkedHashMap<>();
+        int pages = 0;
+        try {
+            while (!endDate.isBefore(startDate) && pages < 40) {
+                String body = fetchFullDailyPage(tencentSymbol, startDate, endDate, marketCode, symbol);
+                List<KlineBar> page = parseTencentDailyKline("1D", body);
+                if (page.isEmpty()) {
+                    break;
+                }
+                for (KlineBar bar : page) {
+                    if (!bar.bucketStart().isBefore(from) && !bar.bucketStart().isAfter(to)) {
+                        merged.putIfAbsent(bar.bucketStart(), bar);
+                    }
+                }
+                LocalDate earliest = LocalDate.ofInstant(page.get(0).bucketStart(), MARKET_ZONE);
+                if (!earliest.isAfter(startDate)) {
+                    break;
+                }
+                LocalDate nextEnd = earliest.minusDays(1);
+                if (!nextEnd.isBefore(endDate)) {
+                    break;
+                }
+                endDate = nextEnd;
+                pages++;
+            }
+            List<KlineBar> bars = merged.values().stream()
+                    .sorted(Comparator.comparing(KlineBar::bucketStart))
+                    .toList();
+            if (bars.isEmpty()) {
+                log.warn("Tencent full-history daily K-line unavailable: market={}, symbol={}, from={}, to={}",
+                        marketCode, symbol, from, to);
+            }
+            return bars;
+        } catch (RuntimeException failure) {
+            log.warn("Tencent full-history daily K-line request failed: market={}, symbol={}, reason={}",
+                    marketCode, symbol, failure.getMessage());
+            return List.of();
+        }
+    }
+    /**
+     * fqkline 触发腾讯 WAF（501 拦截页）时指数退避重试；连续快速回补极易触发，冷却数秒后即可恢复。
+     */
+    private String fetchFullDailyPage(String tencentSymbol, LocalDate startDate, LocalDate endDate,
+                                      String marketCode, String symbol) {
+        long backoffMs = 3_000L;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                return restClient.get()
+                        .uri(cnFullHistoryKlineUrl + tencentSymbol + ",day,"
+                                + startDate + "," + endDate + ",640,")
                         .retrieve().body(String.class);
-        return daily ? parseTencentDailyKline(intervalCode, body)
+            } catch (RuntimeException failure) {
+                if (attempt == 2) {
+                    throw failure;
+                }
+                log.warn("Tencent full-history daily K-line throttled, retrying: market={}, symbol={}, attempt={}, reason={}",
+                        marketCode, symbol, attempt + 1, failure.getMessage());
+                try {
+                    Thread.sleep(backoffMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw failure;
+                }
+                backoffMs = Math.min(backoffMs * 2, 15_000L);
+            }
+        }
+        throw new IllegalStateException("unreachable");
+    }
+
+    private List<KlineBar> fetchTencentFallbackKline(String symbol, String intervalCode) {
+        String tencentSymbol = toTencentSymbol(symbol);
+        String dailyUrl = symbol.endsWith(".HK") ? hkKlineUrl : cnKlineFallbackUrl;
+        String body = "1D".equals(intervalCode)
+                ? restClient.get().uri(dailyUrl + tencentSymbol + ",day,,,320")
+                        .retrieve().body(String.class)
+                : restClient.get().uri(cnHourlyKlineFallbackUrl + tencentSymbol + ","
+                        + ("5M".equals(intervalCode) ? "m5" : "m60") + ",,320")
+                        .retrieve().body(String.class);
+        return "1D".equals(intervalCode)
+                ? parseTencentDailyKline(intervalCode, body)
                 : parseTencentHourlyKline(intervalCode, body);
     }
 
-    private static void appendHkHourlyBars(List<KlineBar> bars, String intervalCode,
+    private static LocalDateTime bucketStart(LocalDateTime timestamp, String intervalCode) {
+        if ("5M".equals(intervalCode)) {
+            return timestamp.truncatedTo(java.time.temporal.ChronoUnit.MINUTES)
+                    .minusMinutes(timestamp.getMinute() % 5);
+        }
+        return timestamp.truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+    }
+
+    private static void appendHkIntradayBars(List<KlineBar> bars, String intervalCode,
                                            String dateText, JsonNode rows) {
         if (dateText.isBlank() || !rows.isArray()) {
             return;
@@ -342,7 +445,8 @@ public class CnStockHttpProvider implements MarketDataProvider {
                 BigDecimal amount = cumulativeAmount.subtract(previousAmount).max(BigDecimal.ZERO);
                 previousVolume = cumulativeVolume;
                 previousAmount = cumulativeAmount;
-                LocalDateTime bucketStart = hkHourWindow(timestamp);
+                LocalDateTime bucketStart = "5M".equals(intervalCode)
+                        ? bucketStart(timestamp, intervalCode) : hkHourWindow(timestamp);
                 buckets.computeIfAbsent(bucketStart, ignored -> new ArrayList<>())
                         .add(new HkMinute(timestamp, new BigDecimal(fields[1]), volume, amount));
             } catch (RuntimeException ignored) {
@@ -360,10 +464,13 @@ public class CnStockHttpProvider implements MarketDataProvider {
                     .reduce(BigDecimal.ZERO, BigDecimal::add);
             BigDecimal amount = minutes.stream().map(HkMinute::amount)
                     .reduce(BigDecimal.ZERO, BigDecimal::add);
-            LocalDateTime bucketStart = entry.getKey().truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+            LocalDateTime bucketStart = "5M".equals(intervalCode) ? entry.getKey()
+                    : entry.getKey().truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+            boolean closed = "5M".equals(intervalCode)
+                    ? !bucketStart.plusMinutes(5).isAfter(now)
+                    : !last.timestamp().isAfter(now);
             bars.add(new KlineBar(intervalCode, bucketStart.atZone(MARKET_ZONE).toInstant(),
-                    first.price(), high, low, last.price(), volume, amount,
-                    !last.timestamp().isAfter(now)));
+                    first.price(), high, low, last.price(), volume, amount, closed));
         }
     }
 
@@ -421,11 +528,11 @@ public class CnStockHttpProvider implements MarketDataProvider {
 
     /** 东方财富 suggest 同时返回股票、债券和板块，只保留当前市场准入支持的标的身份。 */
     List<InstrumentCandidate> parseSearch(String assetType, int limit, String body) {
-        if (body == null || body.isBlank()
-                || (assetType != null && !assetType.isBlank()
-                && !STOCK_TYPE.equalsIgnoreCase(assetType))) {
+        if (body == null || body.isBlank() || !isSearchableType(assetType)) {
             return List.of();
         }
+        String requestedType = assetType == null || assetType.isBlank()
+                ? null : assetType.trim().toUpperCase(Locale.ROOT);
         try {
             JsonNode rows = MAPPER.readTree(body).path("QuotationCodeTable").path("Data");
             if (!rows.isArray()) {
@@ -434,11 +541,13 @@ public class CnStockHttpProvider implements MarketDataProvider {
             List<InstrumentCandidate> candidates = new ArrayList<>();
             for (JsonNode row : rows) {
                 InstrumentCandidate candidate = toInstrumentCandidate(row);
-                if (candidate != null) {
-                    candidates.add(candidate);
-                    if (candidates.size() >= limit) {
-                        break;
-                    }
+                if (candidate == null
+                        || (requestedType != null && !requestedType.equals(candidate.assetType()))) {
+                    continue;
+                }
+                candidates.add(candidate);
+                if (candidates.size() >= limit) {
+                    break;
                 }
             }
             return candidates;
@@ -454,6 +563,9 @@ public class CnStockHttpProvider implements MarketDataProvider {
         String securityTypeName = text(row, "SecurityTypeName");
         if (code.isBlank() || name.isBlank()) {
             return null;
+        }
+        if ("Index".equalsIgnoreCase(classify) || "34".equals(text(row, "JYS"))) {
+            return toIndexCandidate(code, name, row);
         }
         if ("AStock".equalsIgnoreCase(classify) || "NEEQ".equalsIgnoreCase(classify)) {
             String market = switch (securityTypeName) {
@@ -483,12 +595,37 @@ public class CnStockHttpProvider implements MarketDataProvider {
         return null;
     }
 
+    /** 东财沪市指数 JYS=1；深市指数 JYS=5 且 MarketType=2；北交所指数 JYS=34。 */
+    private static InstrumentCandidate toIndexCandidate(String code, String name, JsonNode row) {
+        if (!code.matches("[0-9]{6}")) {
+            return null;
+        }
+        if ("1".equals(text(row, "JYS"))) {
+            return new InstrumentCandidate("SSE_INDEX", code + ".SH", name, INDEX_TYPE,
+                    "CNY", "点", PROVIDER_NAME);
+        }
+        if ("5".equals(text(row, "JYS")) && "2".equals(text(row, "MarketType"))) {
+            return new InstrumentCandidate("SZSE_INDEX", code + ".SZ", name, INDEX_TYPE,
+                    "CNY", "点", PROVIDER_NAME);
+        }
+        if ("34".equals(text(row, "JYS"))) {
+            return new InstrumentCandidate("BSE_INDEX", code + ".BJ", name, INDEX_TYPE,
+                    "CNY", "点", PROVIDER_NAME);
+        }
+        return null;
+    }
+
+    private static boolean isSearchableType(String assetType) {
+        return assetType == null || assetType.isBlank()
+                || SEARCHABLE_TYPES.contains(assetType.trim().toUpperCase(Locale.ROOT));
+    }
+
     private static String text(JsonNode row, String field) {
         return row.path(field).asText("").trim();
     }
 
     private static boolean supportsKlineInterval(String intervalCode) {
-        return "1H".equals(intervalCode) || "1D".equals(intervalCode);
+        return "5M".equals(intervalCode) || "1H".equals(intervalCode) || "1D".equals(intervalCode);
     }
 
     private static BigDecimal numberOrNull(String value) {

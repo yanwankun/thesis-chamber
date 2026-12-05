@@ -45,7 +45,7 @@ public class OperationQueryService {
         if (kline && assetId == null) throw new BizException(BizCode.PARAM_INVALID, "bucketMode=KLINE 必传 assetId");
         Set<String> kinds = parseTypes(types, kline);
         List<Map<String, Object>> all = new ArrayList<>();
-        boolean includeTrade = kinds.contains("BUY") || kinds.contains("SELL") || kinds.contains("REVERSE");
+        boolean includeTrade = kinds.contains("BUY") || kinds.contains("SELL") || kinds.contains("OPEN") || kinds.contains("REVERSE");
         if (includeTrade) for (AstTrade row : trades(assetId, accountId, lower, upper)) all.add(tradeItem(row, kline, normalizedGranularity, normalizedInterval));
         boolean includeFlow = kinds.contains("DEPOSIT") || kinds.contains("WITHDRAW");
         if (includeFlow && assetId == null) for (AstCashFlow row : flows(accountId, lower, upper)) all.add(flowItem(row, kline, normalizedGranularity));
@@ -115,11 +115,11 @@ public class OperationQueryService {
 
     private Set<String> parseTypes(String types, boolean kline) {
         String raw = types == null || types.isBlank()
-                ? (kline ? "BUY,SELL" : "BUY,SELL,DEPOSIT,WITHDRAW") : types;
+                ? (kline ? "BUY,SELL,OPEN" : "BUY,SELL,OPEN,DEPOSIT,WITHDRAW") : types;
         Set<String> result = new LinkedHashSet<>();
         for (String value : raw.split(",")) {
             String kind = value.trim().toUpperCase();
-            if (!kind.isEmpty() && !Set.of("BUY", "SELL", "REVERSE", "DEPOSIT", "WITHDRAW").contains(kind))
+            if (!kind.isEmpty() && !Set.of("BUY", "SELL", "OPEN", "REVERSE", "DEPOSIT", "WITHDRAW").contains(kind))
                 throw new BizException(BizCode.PARAM_INVALID, "types 不支持: " + kind);
             if (!kind.isEmpty()) result.add(kind);
         }
@@ -134,7 +134,7 @@ public class OperationQueryService {
 
     private String normalizeInterval(String value) {
         String interval = value == null || value.isBlank() ? "1D" : value.toUpperCase();
-        return List.of("1H", "4H", "1D", "1M", "1Y").contains(interval) ? interval : interval;
+        return List.of("5M", "1H", "4H", "1D", "1M", "1Y").contains(interval) ? interval : interval;
     }
 
     private String unit(AstAsset asset) {

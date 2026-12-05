@@ -32,7 +32,8 @@ public class CashAccountController {
 
     public record CreateBody(String currency, String accountName, BigDecimal openingBalance,
                              LocalDateTime openedAt) {}
-    public record UpdateBody(String accountName, BigDecimal openingBalance, String status) {}
+    public record UpdateBody(String accountName, BigDecimal openingBalance, String status,
+            Boolean locked, Boolean hidden) {}
 
     @PostMapping("/cash-accounts")
     @PreAuthorize("hasRole('USER')")
@@ -62,7 +63,27 @@ public class CashAccountController {
             throw new BizException(BizCode.PARAM_INVALID, "请求体不能为空");
         }
         return ok(cashAccountService.update(id,
-                new CashAccountService.UpdateRequest(body.accountName(), body.openingBalance(), body.status())));
+                new CashAccountService.UpdateRequest(body.accountName(), body.openingBalance(), body.status(),
+                        body.locked(), body.hidden())));
+    }
+
+
+    public record UnlockTransferBody(Long toAccountId, java.math.BigDecimal amount, String remark) {}
+
+    /** 解锁转出：从锁定账户转到另一个同币种现金账户（唯一绕过锁定的出账路径）。 */
+    @PostMapping("/cash-accounts/{id}/unlock-transfer")
+    @PreAuthorize("hasRole('USER')")
+    public ApiResponse<Map<String, Object>> unlockTransfer(
+            @PathVariable long id,
+            @org.springframework.web.bind.annotation.RequestHeader(value = "Idempotency-Key", required = false)
+            String idempotencyKey,
+            @RequestBody UnlockTransferBody body) {
+        if (body == null) {
+            throw new BizException(BizCode.PARAM_INVALID, "请求体不能为空");
+        }
+        return ok(cashAccountService.unlockTransfer(idempotencyKey,
+                new CashAccountService.UnlockTransferRequest(id, body.toAccountId(),
+                        body.amount(), body.remark())));
     }
 
     @GetMapping("/cash-accounts/{id}/daily-flow")

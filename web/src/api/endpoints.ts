@@ -10,11 +10,14 @@ export const assetApi = {
   update: (id: number | string, body: JsonBody) => api.put<Record<string, unknown>>('/assets/' + id, body),
   disable: (id: number | string) => api.del<null>('/assets/' + id),
   catalog: (query: Query = {}) => api.get<Record<string, unknown>>('/catalog', query),
-  saveCatalogOrder: (body: JsonBody) => api.put<Record<string, unknown>>('/catalog/order', body)
+  saveCatalogOrder: (body: JsonBody) => api.put<Record<string, unknown>>('/catalog/order', body),
+  livePrices: (body: JsonBody) => api.post<Record<string, unknown>>('/market/live-prices', body)
 };
 
 export const cashApi = {
   list: () => api.get<Record<string, unknown>>('/cash-accounts'),
+  unlockTransfer: (id: number | string, body: JsonBody, idempotencyKey: string) =>
+    api.post<Record<string, unknown>>('/cash-accounts/' + id + '/unlock-transfer', body, { 'Idempotency-Key': idempotencyKey }),
   create: (body: JsonBody, idempotencyKey: string) =>
     api.post<Record<string, unknown>>('/cash-accounts', body, { 'Idempotency-Key': idempotencyKey }),
   update: (id: number | string, body: JsonBody) =>
@@ -60,12 +63,21 @@ export const ledgerApi = {
       'Idempotency-Key': idempotencyKey,
       ...(ifMatch ? { 'If-Match': ifMatch } : {})
     }),
-  revertCalibration: (batchId: number | string, idempotencyKey: string) =>
+revertCalibration: (batchId: number | string, idempotencyKey: string) =>
     api.post<Record<string, unknown>>('/ledger/calibrate/' + batchId + '/revert', undefined, {
       'Idempotency-Key': idempotencyKey
     }),
   precheck: (method: string, path: string, body: JsonBody) =>
     api.post<Record<string, unknown>>('/ledger/precheck', { method, path, body })
+};
+
+export const securityApi = {
+  status: () => api.get<Record<string, unknown>>('/auth/security-password/status'),
+  setup: (body: JsonBody) => api.post<null>('/auth/security-password/setup', body),
+  change: (body: JsonBody) => api.post<null>('/auth/security-password/change', body),
+  reset: (body: JsonBody) => api.post<null>('/auth/security-password/reset', body),
+  verify: (body: JsonBody) =>
+    api.post<Record<string, unknown>>('/auth/security-password/verify', body)
 };
 
 export const marketApi = {

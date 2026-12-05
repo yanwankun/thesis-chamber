@@ -222,7 +222,8 @@ public class ValuationSnapshotService {
         valuation.setExpectedCount(included.size());
         valuation.setValuedCount((int) holdings.stream().filter(item -> item.getPrice() != null).count());
         valuation.setFxRatesCny(writeJson(fx));
-        valuation.setNetCashFlow(cashFlowBetween(events, accounts, boundary.businessDate().atStartOfDay(), capturedAt, fx));
+        valuation.setNetCashFlow(cashFlowBetween(events, assets, accounts, List.<ValHoldingSnapshot>of(), holdings,
+                    boundary.businessDate().atStartOfDay(), capturedAt, fx));
         valuation.setReconcileStatus("SKIP");
 
         ValValuationSnapshot previous = valuationMapper.selectOne(new QueryWrapper<ValValuationSnapshot>()
@@ -241,7 +242,8 @@ public class ValuationSnapshotService {
                     previousState, previous.getCapturedAt(), fx);
             BigDecimal beginAsset = totalAssetCny(consistentBegin, previousState, accounts, fx);
             BigDecimal endAsset = totalAssetCny(holdings, state, accounts, fx);
-            var flows = externalFlowsBetween(events, accounts, previous.getCapturedAt(), capturedAt, fx);
+            var flows = externalFlowsBetween(events, assets, accounts, consistentBegin, holdings,
+                    previous.getCapturedAt(), capturedAt, fx);
             BigDecimal pathA = endAsset.subtract(beginAsset).subtract(flows.externalNetCny());
             BigDecimal pathB = attribution(events, accounts, previous.getCapturedAt(), capturedAt,
                     consistentBegin, holdings, previousState, state, beginAsset, endAsset, flows, fx);
@@ -365,19 +367,27 @@ public class ValuationSnapshotService {
                 AstAsset asset = assetById.get(entry.getKey());
                 BigDecimal qty = entry.getValue() == null ? BigDecimal.ZERO : entry.getValue().quantity;
                 if (asset == null || qty.signum() == 0) continue;
-                PriceService.ResolvedPrice price = resolveStored(asset, capturedAt);
                 BigDecimal rate = fx.getOrDefault(asset.getCurrency().toUpperCase(), BigDecimal.ONE);
+                BigDecimal price;
+                try {
+                    PriceService.ResolvedPrice resolved = resolveStored(asset, capturedAt);
+                    price = resolved.price();
+                } catch (BizException | java.util.NoSuchElementException missingPrice) {
+                    // 新登记的期初基线可能没有历史价；用基线成本作期初值，避免把初始转入误算成收益。
+                    price = entry.getValue().avgCost;
+                }
+                if (price == null || price.signum() < 0) price = entry.getValue().avgCost;
                 ValHoldingSnapshot row = new ValHoldingSnapshot();
                 row.setAssetId(entry.getKey());
                 row.setQuantity(qty);
-                row.setPrice(price.price());
+                row.setPrice(price);
                 row.setPriceCurrency(asset.getCurrency());
                 row.setFxRate(rate);
-                row.setMarketValue(scale(qty.multiply(price.price()).multiply(rate)));
+                row.setMarketValue(scale(qty.multiply(price).multiply(rate)));
                 result.add(row);
             }
             return result;
-        } catch (BizException | java.util.NoSuchElementException missingPrice) {
+        } catch (Exception broken) {
             return storedHoldings;
         }
     }
@@ -398,22 +408,72 @@ public class ValuationSnapshotService {
     }
 
     private record Flows(BigDecimal externalNetCny, Map<Long, BigDecimal> externalByAccount,
-                         Map<Long, BigDecimal> tradeNetByAccount) {}
+                         Map<Long, BigDecimal> tradeNetByAccount,
+                         Map<Long, BigDecimal> anchorByAsset) {}
 
     private Flows externalFlowsBetween(List<LedgerCalculationService.LedgerEvent> events,
+                                       List<AstAsset> assets,
                                        List<AstCashAccount> accounts,
+                                       List<ValHoldingSnapshot> beginHoldings,
+                                       List<ValHoldingSnapshot> endHoldings,
                                        LocalDateTime from,
                                        LocalDateTime to,
                                        Map<String, BigDecimal> fx) {
         Map<Long, BigDecimal> external = new HashMap<>();
+        Map<Long, BigDecimal> anchorByAsset = new HashMap<>();
+        Map<Long, ValHoldingSnapshot> beginByAsset = new HashMap<>();
+        Map<Long, ValHoldingSnapshot> endByAsset = new HashMap<>();
+        beginHoldings.forEach(item -> beginByAsset.put(item.getAssetId(), item));
+        endHoldings.forEach(item -> endByAsset.put(item.getAssetId(), item));
         Map<Long, BigDecimal> trade = new HashMap<>();
+        Map<Long, AstAsset> assetById = assets.stream()
+                .filter(item -> item.getId() != null)
+                .collect(java.util.stream.Collectors.toMap(AstAsset::getId, item -> item));
         accounts.forEach(item -> {
             external.put(item.getId(), BigDecimal.ZERO);
             trade.put(item.getId(), BigDecimal.ZERO);
         });
+        BigDecimal anchorContributions = BigDecimal.ZERO;
         for (var event : events) {
             if (event.occurredAt().isBefore(from) || event.occurredAt().isAfter(to)
                     || event.voidedAt() != null || event.reverseOf() != null) {
+                continue;
+            }
+            // 开户注资和期初持仓基线是外部转入/账本基线，不得作为市场收益。
+            if (LedgerCalculationService.LedgerEvent.OPENING.equals(event.source())) {
+                var account = accounts.stream()
+                        .filter(item -> item.getId().equals(event.cashAccountId())).findFirst();
+                if (account.isPresent()) {
+                    BigDecimal rate = fx.getOrDefault(account.get().getCurrency().toUpperCase(), BigDecimal.ONE);
+                    external.merge(event.cashAccountId(), nullSafe(event.quantity()).multiply(rate), BigDecimal::add);
+                }
+                continue;
+            }
+            if (LedgerCalculationService.LedgerEvent.POSITION_ANCHOR.equals(event.source())) {
+                AstAsset asset = assetById.get(event.assetId());
+                if (asset != null && event.quantity() != null && event.price() != null) {
+                    BigDecimal rate = fx.getOrDefault(asset.getCurrency().toUpperCase(), BigDecimal.ONE);
+                    ValHoldingSnapshot begin = beginByAsset.get(event.assetId());
+                    ValHoldingSnapshot end = endByAsset.get(event.assetId());
+                    BigDecimal beginValue = begin == null ? BigDecimal.ZERO : nullSafe(begin.getMarketValue());
+                    BigDecimal endValue = end == null ? BigDecimal.ZERO : nullSafe(end.getMarketValue());
+                    BigDecimal contribution = endValue.subtract(beginValue);
+                    anchorByAsset.merge(event.assetId(), contribution, BigDecimal::add);
+                    anchorContributions = anchorContributions.add(contribution);
+                }
+                continue;
+            }
+            // 期初 OPEN 是普通持仓流水，但代表外部转入成本：不产生现金结算，也不算市场收益。
+            if (LedgerCalculationService.LedgerEvent.TRADE.equals(event.source())
+                    && "OPEN".equals(event.action())) {
+                AstAsset asset = assetById.get(event.assetId());
+                if (asset != null && event.quantity() != null && event.price() != null) {
+                    BigDecimal rate = fx.getOrDefault(asset.getCurrency().toUpperCase(), BigDecimal.ONE);
+                    BigDecimal contribution = event.quantity().multiply(event.price())
+                            .add(nullSafe(event.fee())).multiply(rate);
+                    anchorByAsset.merge(event.assetId(), contribution, BigDecimal::add);
+                    anchorContributions = anchorContributions.add(contribution);
+                }
                 continue;
             }
             var account = accounts.stream().filter(item -> item.getId().equals(event.cashAccountId())).findFirst();
@@ -433,16 +493,19 @@ public class ValuationSnapshotService {
                 trade.merge(event.cashAccountId(), signed.multiply(rate), BigDecimal::add);
             }
         }
-        BigDecimal net = external.values().stream().reduce(BigDecimal.ZERO, BigDecimal::add);
-        return new Flows(scale(net), external, trade);
+        BigDecimal net = external.values().stream().reduce(BigDecimal.ZERO, BigDecimal::add).add(anchorContributions);
+        return new Flows(scale(net), external, trade, anchorByAsset);
     }
 
     private BigDecimal cashFlowBetween(List<LedgerCalculationService.LedgerEvent> events,
+                                       List<AstAsset> assets,
                                        List<AstCashAccount> accounts,
+                                       List<ValHoldingSnapshot> beginHoldings,
+                                       List<ValHoldingSnapshot> endHoldings,
                                        LocalDateTime from,
                                        LocalDateTime to,
                                        Map<String, BigDecimal> fx) {
-        return externalFlowsBetween(events, accounts, from, to, fx).externalNetCny();
+        return externalFlowsBetween(events, assets, accounts, List.of(), List.of(), from, to, fx).externalNetCny();
     }
 
     private BigDecimal attribution(List<LedgerCalculationService.LedgerEvent> events,
@@ -465,10 +528,14 @@ public class ValuationSnapshotService {
         endMv.keySet().stream().distinct().forEach(assetId -> assetPnl.put(assetId, BigDecimal.ZERO));
         beginMv.keySet().stream().distinct().forEach(assetId -> assetPnl.put(assetId, BigDecimal.ZERO));
         assetPnl.replaceAll((assetId, old) -> nullSafe(endMv.get(assetId)).subtract(nullSafe(beginMv.get(assetId))));
+        // 期初/校准锚点造成的市值变化是外部转入或账本重置，不计入区间收益。
+        flows.anchorByAsset().forEach((assetId, contribution) ->
+                assetPnl.merge(assetId, nullSafe(contribution).negate(), BigDecimal::add));
 
         // 持仓市值变化需要扣除买入投入、加回卖出回款；对应现金侧已剔除交易结算。
         for (var event : events) {
             if (!LedgerCalculationService.LedgerEvent.TRADE.equals(event.source())
+                    || "OPEN".equals(event.action())
                     || event.occurredAt().isBefore(from) || event.occurredAt().isAfter(to)
                     || event.voidedAt() != null || event.reverseOf() != null) continue;
             AstCashAccount account = accounts.stream()
@@ -516,6 +583,8 @@ public class ValuationSnapshotService {
     }
 
 }
+
+
 
 
 

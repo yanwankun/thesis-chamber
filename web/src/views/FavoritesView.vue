@@ -365,12 +365,53 @@ async function selectGroup(item: Record<string, any>): Promise<void> {
   await loadDetail();
 }
 
+let livePriceRequestId = 0;
+let livePriceTimer: number | undefined;
+
 async function loadDetail(): Promise<void> {
   if (!selectedGroupId.value) {
     detailResult.value = {};
     return;
   }
   detailResult.value = await personalApi.favorite(selectedGroupId.value, { ...memberPage });
+  void refreshLivePrices();
+}
+
+/** 收藏成员先渲染账本快照价，再异步批量拉实时价；失败保留原值。 */
+async function refreshLivePrices(): Promise<void> {
+  const refs = members.value.map(item => ({
+    marketCode: String(item.marketCode ?? ''),
+    assetType: String(item.assetType ?? ''),
+    symbol: String(item.symbol ?? ''),
+    currency: String(item.currency ?? '')
+  })).filter(ref => ref.marketCode && ref.symbol);
+  if (!refs.length) return;
+  const requestId = ++livePriceRequestId;
+  try {
+    const updates = toArray<Record<string, any>>(await assetApi.livePrices({ assets: refs }));
+    if (requestId !== livePriceRequestId) return;
+    const byKey = new Map(updates.map(row => [livePriceKey(row), row]));
+    detailResult.value = {
+      ...detailResult.value,
+      items: members.value.map(item => {
+        const row = byKey.get(livePriceKey(item));
+        if (!row) return item;
+        return {
+          ...item,
+          lastPrice: row.lastPrice ?? item.lastPrice,
+          priceChangeRate: row.priceChangeRate ?? item.priceChangeRate,
+          prevClose: row.prevClose ?? item.prevClose,
+          prevCloseAt: row.prevCloseAt ?? item.prevCloseAt
+        };
+      })
+    };
+  } catch {
+    // 实时价刷新失败不影响收藏列表展示。
+  }
+}
+
+function livePriceKey(item: Record<string, any>): string {
+  return [item.marketCode, item.assetType, item.symbol, item.currency].join('|');
 }
 
 function changeMemberPage(page: number): void {
@@ -560,9 +601,13 @@ function changeTitle(item: Record<string, any>): string {
   return `上日收盘 ${close}；基准时间 ${at}`;
 }
 
-/** K 线页按 source 高亮来源菜单并显示「返回我的收藏」。 */
+/** K 线页按 source 高亮来源菜单并显示「返回我的收藏」；groupId 用于默认选中当前列表。 */
 function openKline(item: Record<string, any>): void {
-  if (item.assetId != null) void router.push('/market/' + item.assetId + '?source=favorites');
+  if (item.assetId == null) return;
+  const query = selectedGroupId.value
+    ? '?source=favorites&groupId=' + String(selectedGroupId.value)
+    : '?source=favorites';
+  void router.push('/market/' + String(item.assetId) + query);
 }
 
 async function openDetail(item: Record<string, any>): Promise<void> {
@@ -583,9 +628,14 @@ async function openDetail(item: Record<string, any>): Promise<void> {
 
 onMounted(() => {
   void loadGroups();
+  // 收藏页常驻时每 15 秒刷新一次当前分组成员实时价。
+  livePriceTimer = window.setInterval(() => {
+    if (!loading.value) void refreshLivePrices();
+  }, 15000);
 });
 
 onBeforeUnmount(() => {
+  if (livePriceTimer !== undefined) window.clearInterval(livePriceTimer);
   cancelPress();
   window.removeEventListener('pointermove', onDragMove);
   window.removeEventListener('pointerup', onDragEnd);

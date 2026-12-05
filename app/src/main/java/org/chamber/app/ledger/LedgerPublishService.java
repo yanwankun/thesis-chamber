@@ -568,9 +568,12 @@ public class LedgerPublishService {
                 if (!asset.getCurrency().equalsIgnoreCase(account.getCurrency())) {
                     throw new BizException(BizCode.PARAM_INVALID, "交易计价币种与结算账户币种不一致");
                 }
-                requireWithinWindow(command.tradedAt(), firstBuyExempt(asset.getId()), BizCode.WINDOW_EXCEEDED);
+                requireWithinWindow(command.tradedAt(), firstPositionExempt(asset.getId()), BizCode.WINDOW_EXCEEDED);
                 requireAfterAnchor(asset.getId(), account.getId(), command.tradedAt());
-                checkTradingSession(asset, command.tradedAt());
+                // 期初持仓可以发生在系统启用前的任意历史时刻，不按当前交易时段拦截。
+                if (!"OPEN".equals(command.side())) {
+                    checkTradingSession(asset, command.tradedAt());
+                }
                 boundary = portfolioBoundary(assets, command.tradedAt(),
                         financialDayService.settlementAtOrAfter(asset.getMarketCode(), asset.getClassCode(),
                                 command.tradedAt()).orElse(null));
@@ -707,7 +710,7 @@ public class LedgerPublishService {
                         if (!asset.getCurrency().equalsIgnoreCase(account.getCurrency())) {
                             throw new BizException(BizCode.PARAM_INVALID, "交易计价币种与结算账户币种不一致");
                         }
-                        requireWithinWindow(entry.tradedAt(), firstBuyExempt(asset.getId()),
+                        requireWithinWindow(entry.tradedAt(), firstPositionExempt(asset.getId()),
                                 BizCode.BATCH_WINDOW_EXCEEDED);
                         requireAfterAnchor(asset.getId(), account.getId(), entry.tradedAt());
                         checkTradingSession(asset, entry.tradedAt());
@@ -763,10 +766,12 @@ public class LedgerPublishService {
         throw new BizException(BizCode.NOT_FOUND, "目标流水不存在");
     }
 
-    /** 首笔买入豁免补录窗口：该标的尚无有效 BUY 时豁免日期限制（资金与持仓仍校验）。 */
-    private boolean firstBuyExempt(Long assetId) {
+    /** 首笔持仓豁免补录窗口：该标的无有效买入/期初时豁免日期限制。 */
+    private boolean firstPositionExempt(Long assetId) {
         return tradeMapper.selectCount(new QueryWrapper<AstTrade>()
-                .eq("asset_id", assetId).eq("side", "BUY").isNull("voided_at").isNull("reverse_of")) == 0;
+                .eq("asset_id", assetId)
+                .in("side", "BUY", "OPEN")
+                .isNull("voided_at").isNull("reverse_of")) == 0;
     }
 
     /** 055/056：补录窗口。豁免仅用于首笔买入；违反返回调用方指定的业务码。 */
@@ -831,6 +836,14 @@ public class LedgerPublishService {
         }
         if (command.occurredAt().isBefore(account.getOpenedAt())) {
             throw new BizException(BizCode.PARAM_INVALID, "流水早于账户生效时间");
+        }
+        // 锁定账户：普通 WITHDRAW 拒绝（唯一合法出账路径 = CashAccountService.unlockTransfer，不经过本方法）。
+        if ("WITHDRAW".equals(command.type()) && Boolean.TRUE.equals(account.getLocked())) {
+            throw new BizException(BizCode.STATE_TRANSITION_INVALID, "账户已锁定，普通出账被拒绝；请通过解锁转出功能操作");
+        }
+        // 隐藏账户：普通模式下拒绝所有写入（不只前端禁用）。
+        if (Boolean.TRUE.equals(account.getHidden()) && !TenantContext.privacyMode()) {
+            throw new BizException(BizCode.FORBIDDEN, "隐藏账户须在私密模式下操作");
         }
     }
 
@@ -957,11 +970,13 @@ public class LedgerPublishService {
         row.setFee(command.fee().setScale(18, RoundingMode.HALF_UP));
         row.setAmount(amount);
         boolean buy = "BUY".equals(command.side());
-        row.setRealizedPnl(buy ? null : after.realizedPnl.subtract(before.realizedPnl));
+        boolean open = "OPEN".equals(command.side());
+        row.setRealizedPnl(buy || open ? null : after.realizedPnl.subtract(before.realizedPnl));
         row.setAvgCostAfter(after.avgCost.setScale(6, RoundingMode.HALF_UP));
         row.setCostBasisAfter(after.costBasis);
         row.setRealizedPnlAfter(after.realizedPnl);
-        BigDecimal costDelta = buy ? amount.add(row.getFee()) : before.costBasis.subtract(after.costBasis);
+        BigDecimal costDelta = buy || open
+                ? amount.add(row.getFee()) : before.costBasis.subtract(after.costBasis);
         row.setCostDelta(costDelta);
         FxRateService.ResolvedFx tradeFx = "CNY".equalsIgnoreCase(asset.getCurrency())
                 ? null : fxRateService.resolveAndApply(asset.getCurrency(),
@@ -1033,16 +1048,18 @@ public class LedgerPublishService {
 
         BigDecimal newAmount = newQty.multiply(newPrice).setScale(18, RoundingMode.HALF_UP);
         boolean buy = "BUY".equals(original.getSide());
+        boolean open = "OPEN".equals(original.getSide());
         original.setTradedAt(newAt);
         original.setQty(newQty);
         original.setPrice(newPrice);
         original.setFee(newFee);
         original.setAmount(newAmount);
-        original.setRealizedPnl(buy ? null : after.realizedPnl.subtract(before.realizedPnl));
+        original.setRealizedPnl(buy || open ? null : after.realizedPnl.subtract(before.realizedPnl));
         original.setAvgCostAfter(after.avgCost.setScale(6, RoundingMode.HALF_UP));
         original.setCostBasisAfter(after.costBasis);
         original.setRealizedPnlAfter(after.realizedPnl);
-        BigDecimal costDelta = buy ? newAmount.add(newFee) : before.costBasis.subtract(after.costBasis);
+        BigDecimal costDelta = buy || open
+                ? newAmount.add(newFee) : before.costBasis.subtract(after.costBasis);
         original.setCostDelta(costDelta);
         AstAsset asset = assetMapper.selectById(original.getAssetId());
         FxRateService.ResolvedFx fx = asset != null && "CNY".equalsIgnoreCase(asset.getCurrency())
@@ -1136,7 +1153,11 @@ public class LedgerPublishService {
         reverse.setUserId(userId);
         reverse.setAssetId(original.getAssetId());
         reverse.setCashAccountId(original.getCashAccountId());
-        reverse.setSide("BUY".equals(original.getSide()) ? "REVERSE_SELL" : "REVERSE_BUY");
+        reverse.setSide(switch (original.getSide()) {
+            case "BUY" -> "REVERSE_SELL";
+            case "OPEN" -> "REVERSE_OPEN";
+            default -> "REVERSE_BUY";
+        });
         reverse.setQty(original.getQty());
         reverse.setPrice(original.getPrice());
         reverse.setFee(original.getFee());
@@ -1339,8 +1360,8 @@ public class LedgerPublishService {
         if (at == null || at.isAfter(LocalDateTime.now())) {
             throw new BizException(BizCode.PARAM_INVALID, "tradedAt 必须为当前或历史时间");
         }
-        if (!"BUY".equals(side) && !"SELL".equals(side)) {
-            throw new BizException(BizCode.PARAM_INVALID, "side 仅支持 BUY/SELL");
+        if (!"BUY".equals(side) && !"SELL".equals(side) && !"OPEN".equals(side)) {
+            throw new BizException(BizCode.PARAM_INVALID, "side 仅支持 BUY/SELL/OPEN");
         }
         if (qty == null || qty.signum() <= 0 || price == null || price.signum() <= 0
                 || fee == null || fee.signum() < 0) {

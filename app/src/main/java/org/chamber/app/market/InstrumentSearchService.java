@@ -35,6 +35,12 @@ public class InstrumentSearchService {
     }
 
     public InstrumentSearchResponse search(long userId, String keyword, String type, Integer limit) {
+        return search(userId, keyword, type, limit, false);
+    }
+
+    /** localOnly 供账本录入使用：只搜已配置目录，不请求外部 Provider 扩展候选。 */
+    public InstrumentSearchResponse search(long userId, String keyword, String type, Integer limit,
+                                           boolean localOnly) {
         if (!rateLimiter.tryAcquire(userId)) {
             throw new BizException(BizCode.RATE_LIMITED);
         }
@@ -47,6 +53,12 @@ public class InstrumentSearchService {
                 merged.put(candidateKey(candidate), candidate));
         searchCatalog(normalizedType, normalizedKeyword, safeLimit).forEach(candidate ->
                 merged.putIfAbsent(candidateKey(candidate), candidate));
+
+        if (localOnly) {
+            return new InstrumentSearchResponse(merged.values().stream()
+                    .limit(safeLimit)
+                    .toList(), false);
+        }
 
         boolean degraded = false;
         for (MarketDataProvider provider : router.searchProviders()) {

@@ -210,15 +210,28 @@ async function submit(): Promise<void> {
   saving.value = true;
   errorMessage.value = '';
   try {
+    // 只提交实际修改的主体；未修改的持仓/账户不参与 4027 冲突检查。
+    const changedPositions = positions.value.filter(item =>
+      Number(item.inputQty) !== Number(item.quantity)
+      || Number(item.inputAvgCost) !== Number(item.avgCost ?? 0)
+    );
+    const changedCashAccounts = cashAccounts.value.filter(item =>
+      Number(item.inputBalance) !== Number(item.balance)
+    );
+    if (!changedPositions.length && !changedCashAccounts.length) {
+      ElMessage.warning('请先修改至少一个持仓或现金余额');
+      return;
+    }
+
     await ledgerApi.calibrate({
       reason: reason.value,
       baselineAt: null,
-      positions: positions.value.map(item => ({
+      positions: changedPositions.map(item => ({
         assetId: item.assetId,
         qty: item.inputQty,
-        avgCost: item.inputAvgCost
+        avgCost: Number(item.inputQty) === 0 ? null : item.inputAvgCost
       })),
-      cashAccounts: cashAccounts.value.map(item => ({
+      cashAccounts: changedCashAccounts.map(item => ({
         cashAccountId: item.cashAccountId,
         balance: item.inputBalance
       }))
@@ -257,3 +270,4 @@ async function revert(batchId: number): Promise<void> {
   }
 }
 </script>
+

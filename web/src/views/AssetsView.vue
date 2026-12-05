@@ -3,10 +3,10 @@
     <header class="page-header">
       <div>
         <h1>持仓</h1>
-        <p>持仓由流水驱动；缺价时保留行并显示 —，不补 0。</p>
+        <p>持仓由流水驱动；系统启用前已有持仓请录入期初持仓。缺价时保留行并显示 —，不补 0。</p>
       </div>
       <div class="flex">
-        <el-button type="primary" @click="openCreate">新增标的</el-button>
+        <el-button @click="openingPositionVisible = true">录入期初持仓</el-button>
         <el-button @click="load">刷新</el-button>
       </div>
     </header>
@@ -83,7 +83,7 @@
           <el-descriptions :column="2" border size="small">
             <el-descriptions-item label="单位">{{ detail.unit ?? '—' }}</el-descriptions-item>
             <el-descriptions-item label="行情可用">{{ formatBoolean(detail.priceAvailable ?? detail.lastPrice != null) }}</el-descriptions-item>
-            <el-descriptions-item label="行情状态">{{ detail.feedStatus ?? '—' }}</el-descriptions-item>
+            <el-descriptions-item label="估值参与状态">{{ detail.feedStatus ?? '—' }}</el-descriptions-item>
             <el-descriptions-item label="价格时间">{{ formatDateTime(detail.priceAt) }}</el-descriptions-item>
             <el-descriptions-item label="已实现盈亏 CNY">{{ formatMoney(detail.realizedPnlCny) }}</el-descriptions-item>
             <el-descriptions-item label="浮动收益率">{{ formatPercent(detail.floatingPnlRate) }}</el-descriptions-item>
@@ -111,6 +111,7 @@
     </el-dialog>
 
     <AssetDialog v-model="assetDialog.visible" :edit-id="assetDialog.editId" :initial="assetDialog.initial" :feed-status-editable="false" @saved="load" />
+    <OpeningPositionDialog v-model="openingPositionVisible" @saved="load" />
     <EntryDetailDialog v-model="entryDialog.visible" :source="entryDialog.source" :id="entryDialog.id" @refreshed="load" />
   </div>
 </template>
@@ -121,6 +122,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
 import AssetDialog from '../components/AssetDialog.vue';
 import EntryDetailDialog from '../components/EntryDetailDialog.vue';
+import OpeningPositionDialog from '../components/OpeningPositionDialog.vue';
 import Pager from '../components/Pager.vue';
 import { assetApi, ledgerApi } from '../api/endpoints';
 import { errorMessage as getErrorMessage, formatBoolean, formatDateTime, formatMoney, formatPercent, formatQty, toArray, toRecord } from '../utils/format';
@@ -134,6 +136,7 @@ const errorMessage = ref('');
 const result = ref<Record<string, any>>({});
 const detail = ref<Record<string, any> | null>(null);
 const detailVisible = ref(false);
+const openingPositionVisible = ref(false);
 const detailLoading = ref(false);
 const recentEntriesError = ref('');
 const recentEntriesResult = ref<Record<string, any>>({});
@@ -235,12 +238,6 @@ function openEntry(entry: Record<string, any>): void {
   entryDialog.source = String(entry.source ?? 'TRADE');
   entryDialog.id = Number(entry.id);
   entryDialog.visible = true;
-}
-
-function openCreate(): void {
-  assetDialog.editId = null;
-  assetDialog.initial = null;
-  assetDialog.visible = true;
 }
 
 function openEdit(item: Record<string, any>): void {

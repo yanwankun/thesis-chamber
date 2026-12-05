@@ -23,17 +23,20 @@ public class InstrumentSearchController {
         this.searchService = searchService;
     }
 
-    public record SearchQuery(@NotBlank String keyword, String type, Integer limit) {}
+    public record SearchQuery(@NotBlank String keyword, String type, Integer limit,
+                              Boolean localOnly) {}
 
     @GetMapping("/search")
     @PreAuthorize("hasRole('USER')")
     public ApiResponse<InstrumentSearchResponse> search(
             @RequestParam @NotBlank String keyword,
             @RequestParam(required = false) String type,
-            @RequestParam(required = false) Integer limit) {
+            @RequestParam(required = false) Integer limit,
+            @RequestParam(required = false) Boolean localOnly) {
         var principal = (org.chamber.app.security.AuthenticatedUser)
                 SecurityContextHolder.getContext().getAuthentication().getPrincipal();
-        return ok(searchService.search(principal.userId(), keyword, type, limit));
+        return ok(searchService.search(principal.userId(), keyword, type, limit,
+                Boolean.TRUE.equals(localOnly)));
     }
 
     private static <T> ApiResponse<T> ok(T data) {

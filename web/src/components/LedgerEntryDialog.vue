@@ -23,13 +23,35 @@
       <el-tab-pane label="买卖" name="TRADE">
         <el-form label-width="96px" class="form-grid">
           <el-form-item label="标的">
-            <el-select v-hover-dismiss v-model="trade.assetId" filterable placeholder="选择持仓或项目池标的">
-              <el-option
-                v-for="item in assets"
-                :key="String(item.id)"
-                :value="Number(item.id)"
-                :label="String(item.symbol) + ' · ' + String(item.name ?? '')"
-              />
+            <el-select
+              v-hover-dismiss
+              v-model="tradeAssetKey"
+              filterable
+              remote
+              clearable
+              reserve-keyword
+              :remote-method="searchTradeAssets"
+              :loading="searchingTradeAssets"
+              placeholder="输入代码或名称搜索已支持标的"
+              @change="chooseTradeAsset"
+              @clear="clearTradeAssetSearch"
+            >
+              <el-option-group v-if="assets.length" label="已登记标的">
+                <el-option
+                  v-for="item in assets"
+                  :key="'asset:' + item.id"
+                  :value="'asset:' + item.id"
+                  :label="item.symbol + ' · ' + (item.name ?? '未命名')"
+                />
+              </el-option-group>
+              <el-option-group v-if="tradeCatalogOptions.length" label="目录候选">
+                <el-option
+                  v-for="item in tradeCatalogOptions"
+                  :key="item.key"
+                  :value="item.key"
+                  :label="item.symbol + ' · ' + item.name"
+                />
+              </el-option-group>
             </el-select>
           </el-form-item>
           <el-form-item label="结算账户">
@@ -197,12 +219,22 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
+import { ApiError } from '../api/client';
 import LedgerDateTimePicker from './LedgerDateTimePicker.vue';
 import { assetApi, cashApi, ledgerApi, marketApi } from '../api/endpoints';
-import { errorMessage as getErrorMessage, formatDateTime, formatNumber, localDateTimeInput, toArray } from '../utils/format';
+import { errorMessage as getErrorMessage, formatDateTime, formatNumber, localDateTimeInput, toArray, toRecord } from '../utils/format';
 import { trackLedgerPublication } from '../utils/ledgerPublication';
 
 interface AssetOption { id: number; symbol: string; name?: string; currency?: string }
+interface CatalogTarget {
+  key: string;
+  assetId?: number;
+  marketCode: string;
+  symbol: string;
+  name: string;
+  currency: string;
+  meta?: string;
+}
 interface AccountOption { id: number; currency: string; accountName: string }
 interface BatchEntry {
   type: 'TRADE' | 'CASH_FLOW';
@@ -231,6 +263,9 @@ const mode = ref<'TRADE' | 'CASH_FLOW' | 'BATCH'>('TRADE');
 // 幂等键在每次打开对话框时生成一次并复用；提交失败重试沿用同一键，避免重复入账。
 const pendingIdempotencyKey = ref<string>('');
 const assets = ref<AssetOption[]>([]);
+const tradeCatalogOptions = ref<CatalogTarget[]>([]);
+const tradeAssetKey = ref('');
+const searchingTradeAssets = ref(false);
 const accounts = ref<AccountOption[]>([]);
 const checking = ref(false);
 const saving = ref(false);
@@ -247,6 +282,7 @@ let autoFilledTradePrice: number | null = null;
 
 const trade = reactive({
   assetId: undefined as number | undefined,
+  assetKey: '' as string,
   cashAccountId: undefined as number | undefined,
   side: 'BUY' as 'BUY' | 'SELL',
   qty: undefined as number | undefined,
@@ -299,6 +335,8 @@ async function loadOptions(): Promise<void> {
       name: item.name == null ? undefined : String(item.name),
       currency: item.currency == null ? undefined : String(item.currency)
     }));
+    tradeCatalogOptions.value = [];
+    tradeAssetKey.value = trade.assetId ? 'asset:' + trade.assetId : '';
     accounts.value = toArray<Record<string, any>>(accountResult.items).map(item => ({
       id: Number(item.id),
       currency: String(item.currency ?? ''),
@@ -308,6 +346,104 @@ async function loadOptions(): Promise<void> {
     if (!cashFlow.occurredAt) cashFlow.occurredAt = localDateTimeInput();
   } catch (error) {
     errorMessage.value = getErrorMessage(error, '基础数据加载失败');
+  }
+}
+
+function tradeTargetKey(item: CatalogTarget): string {
+  return item.assetId ? 'asset:' + item.assetId : item.key;
+}
+
+async function searchTradeAssets(query: string): Promise<void> {
+  const keyword = query.trim();
+  if (!keyword) {
+    tradeCatalogOptions.value = [];
+    return;
+  }
+  searchingTradeAssets.value = true;
+  try {
+    const result = toRecord(await marketApi.search({ keyword, limit: 20, localOnly: true }));
+    const registeredIds = new Set(assets.value.map(item => item.id));
+    tradeCatalogOptions.value = toArray<Record<string, any>>(result.candidates)
+      .map(item => {
+        const assetId = optionId(item.assetId);
+        return {
+          key: 'catalog:' + String(item.marketCode ?? '') + '|' + String(item.symbol ?? ''),
+          assetId,
+          marketCode: String(item.marketCode ?? ''),
+          symbol: String(item.symbol ?? ''),
+          name: String(item.name ?? ''),
+          currency: String(item.currency ?? ''),
+          meta: [item.marketCode, item.currency].filter(Boolean).join(' · ')
+        };
+      })
+      .filter(item => item.marketCode && item.symbol && item.name && item.currency
+        && !(item.assetId && registeredIds.has(item.assetId)));
+  } catch {
+    tradeCatalogOptions.value = [];
+  } finally {
+    searchingTradeAssets.value = false;
+  }
+}
+
+function clearTradeAssetSearch(): void {
+  tradeCatalogOptions.value = [];
+}
+
+async function ensureTradeTarget(item: CatalogTarget): Promise<number> {
+  if (item.assetId && item.assetId > 0) return item.assetId;
+  try {
+    const created = toRecord(await assetApi.create({
+      marketCode: item.marketCode,
+      symbol: item.symbol,
+      name: item.name,
+      currency: item.currency
+    }));
+    const assetId = optionId(created.id);
+    if (!assetId) throw new Error('标的登记成功但响应缺少 ID');
+    item.assetId = assetId;
+    return assetId;
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 4008) {
+      const assetId = optionId(toRecord(error.data).existingAssetId);
+      if (assetId) {
+        item.assetId = assetId;
+        return assetId;
+      }
+    }
+    throw error;
+  }
+}
+
+async function chooseTradeAsset(value: string): Promise<void> {
+  const key = String(value ?? '');
+  if (!key) {
+    trade.assetId = undefined;
+    return;
+  }
+  if (key.startsWith('asset:')) {
+    const assetId = optionId(key.slice(6));
+    if (!assetId) return;
+    trade.assetId = assetId;
+    return;
+  }
+  const item = tradeCatalogOptions.value.find(row => tradeTargetKey(row) === key)
+    ?? tradeCatalogOptions.value.find(row => row.key === key);
+  if (!item) return;
+  try {
+    trade.assetId = await ensureTradeTarget(item);
+    tradeAssetKey.value = 'asset:' + trade.assetId;
+    if (!assets.value.some(row => row.id === trade.assetId)) {
+      assets.value.unshift({
+        id: trade.assetId,
+        symbol: item.symbol,
+        name: item.name,
+        currency: item.currency
+      });
+    }
+  } catch (error) {
+    trade.assetId = undefined;
+    tradeAssetKey.value = '';
+    ElMessage.error(getErrorMessage(error, '标的登记失败'));
   }
 }
 
@@ -542,3 +678,4 @@ async function submit(): Promise<void> {
   color: var(--in);
 }
 </style>
+

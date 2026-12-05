@@ -117,9 +117,10 @@ public class LedgerEntryQueryService {
         List<EntryRow> openings = assetId == null
                 ? queryOpenings(kindFilter, userId, accountId, lower, upper, decoded, prev, pageSize + 1) : List.of();
 
-        List<EntryRow> merged = new ArrayList<>(trades);
-        merged.addAll(flows);
-        merged.addAll(openings);
+        Set<Long> hidden = hiddenAccountIds(userId);
+        List<EntryRow> merged = new ArrayList<>(filterHidden(trades, hidden));
+        merged.addAll(filterHidden(flows, hidden));
+        merged.addAll(filterHidden(openings, hidden));
         if (prev) {
             // prev 抓取方向为升序，展示前恢复 DESC。
             merged.sort(rowOrder());
@@ -180,15 +181,39 @@ public class LedgerEntryQueryService {
                 .eq("id", accountId).eq("user_id", userId));
     }
 
+    /** 普通模式下返回 hidden=true 账户 id 集合，用于过滤流水查询；私密模式下返回空集合。 */
+    private Set<Long> hiddenAccountIds(long userId) {
+        if (TenantContext.privacyMode()) {
+            return Set.of();
+        }
+        Set<Long> result = new java.util.HashSet<>();
+        for (AstCashAccount item : accountMapper.selectList(new QueryWrapper<AstCashAccount>()
+                .eq("user_id", userId).eq("hidden", 1))) {
+            result.add(item.getId());
+        }
+        return result;
+    }
+
+    /** 过滤 EntryRow 中的隐藏账户记录。 */
+    private List<EntryRow> filterHidden(List<EntryRow> rows, Set<Long> hidden) {
+        if (hidden.isEmpty()) return rows;
+        List<EntryRow> visible = new ArrayList<>();
+        for (EntryRow row : rows) {
+            if (row.accountId() != null && hidden.contains(row.accountId())) continue;
+            visible.add(row);
+        }
+        return visible;
+    }
+
     private Set<String> parseTypes(String types) {
         if (types == null || types.isBlank()) {
-            return Set.of("BUY", "SELL", "REVERSE", "DEPOSIT", "WITHDRAW", "OPENING");
+            return Set.of("BUY", "SELL", "OPEN", "REVERSE", "DEPOSIT", "WITHDRAW", "OPENING");
         }
         Set<String> result = new HashSet<>();
         for (String item : types.split(",")) {
             String kind = item.trim().toUpperCase();
             if (!kind.isEmpty()) {
-                if (!Set.of("BUY", "SELL", "REVERSE", "DEPOSIT", "WITHDRAW", "OPENING").contains(kind)) {
+                if (!Set.of("BUY", "SELL", "OPEN", "REVERSE", "DEPOSIT", "WITHDRAW", "OPENING").contains(kind)) {
                     throw new BizException(BizCode.PARAM_INVALID, "types 不支持: " + kind);
                 }
                 result.add(kind);
@@ -201,8 +226,9 @@ public class LedgerEntryQueryService {
                                        LocalDateTime upper, Cursor cursor, boolean prev, int limit) {
         boolean wantBuy = kinds.contains("BUY");
         boolean wantSell = kinds.contains("SELL");
+        boolean wantOpen = kinds.contains("OPEN");
         boolean wantReverse = kinds.contains("REVERSE");
-        if (!wantBuy && !wantSell && !wantReverse) {
+        if (!wantBuy && !wantSell && !wantOpen && !wantReverse) {
             return List.of();
         }
         QueryWrapper<AstTrade> wrapper = new QueryWrapper<AstTrade>()
@@ -456,6 +482,7 @@ public class LedgerEntryQueryService {
             AstTrade original = tradeMapper.selectById(row.getReverseOf());
             return original == null ? null : computeTradeCashImpact(original).negate();
         }
+        if ("OPEN".equals(row.getSide())) return BigDecimal.ZERO;
         BigDecimal sign = "BUY".equals(row.getSide()) ? BigDecimal.ONE.negate() : BigDecimal.ONE;
         BigDecimal net = "BUY".equals(row.getSide())
                 ? row.getAmount().add(row.getFee()) : row.getAmount().subtract(row.getFee());
@@ -479,19 +506,22 @@ public class LedgerEntryQueryService {
         if (accountId == null) {
             boolean buy = kinds.contains("BUY");
             boolean sell = kinds.contains("SELL");
+            boolean open = kinds.contains("OPEN");
             boolean reverse = kinds.contains("REVERSE");
-            if (buy || sell || reverse) {
+            if (buy || sell || open || reverse) {
                 QueryWrapper<AstTrade> query = new QueryWrapper<AstTrade>()
                         .eq("user_id", userId)
                         .select("COUNT(*) AS row_count",
                                 "COALESCE(SUM(CASE WHEN voided_at IS NULL AND reverse_of IS NULL "
                                         + "THEN ROUND((CASE WHEN side = 'BUY' THEN -(amount + fee) "
-                                        + "ELSE amount - fee END) * fx_rate, 2) ELSE 0 END), 0) AS net_impact")
+                                        + "WHEN side = 'OPEN' THEN 0 ELSE amount - fee END) "
+                                        + "* fx_rate, 2) ELSE 0 END), 0) AS net_impact")
                         .ge("traded_at", lower).lt("traded_at", upper);
                 if (assetId != null) query.eq("asset_id", assetId);
                 query.and(w -> {
                     if (buy) w.or(x -> x.eq("side", "BUY").isNull("reverse_of"));
                     if (sell) w.or(x -> x.eq("side", "SELL").isNull("reverse_of"));
+                    if (open) w.or(x -> x.eq("side", "OPEN").isNull("reverse_of"));
                     if (reverse) w.or(x -> x.isNotNull("reverse_of"));
                 });
                 Map<String, Object> row = tradeMapper.selectMaps(query).get(0);
@@ -713,5 +743,4 @@ public class LedgerEntryQueryService {
         }
     }
 }
-
 

@@ -616,6 +616,7 @@ const calibrationMarks = computed<CalibrationMark[]>(() => {
 const OPERATION_LABELS: Record<string, string> = {
   BUY: 'B',
   SELL: 'S',
+  OPEN: 'O',
   DEPOSIT: 'IN',
   WITHDRAW: 'OUT',
   REVERSE: 'R'
@@ -949,11 +950,53 @@ const xTicks = computed<XTick[]>(() => {
       lastTick.label = formatDateValue(lastTickTime, true).split(' ')[1] ?? '—';
     }
   }
-  if (ticks.length === 1) {
-    return [{ ...ticks[0], anchor: ticks[0].index === 0 ? 'start' : 'end' }];
-  }
-  return ticks;
+  return spaceXTicks(ticks);
 });
+
+/** X 轴用等宽字体估算标签宽度，避免末端实时点标签和常规刻度重叠。 */
+function estimateXTickWidth(label: string): number {
+  return Math.max(24, label.length * 6.8 + 2);
+}
+
+function xTickBounds(tick: XTick): { start: number; end: number } {
+  const width = estimateXTickWidth(tick.label);
+  const startOffset = tick.anchor === 'end' ? width
+    : tick.anchor === 'start' ? 0
+    : width / 2;
+  const endOffset = tick.anchor === 'end' ? 0
+    : tick.anchor === 'start' ? width
+    : width / 2;
+  return { start: tick.x - startOffset, end: tick.x + endOffset };
+}
+
+function xTicksOverlap(left: XTick, right: XTick, padding = 6): boolean {
+  const a = xTickBounds(left);
+  const b = xTickBounds(right);
+  return Math.max(a.start, b.start) < Math.min(a.end, b.end) + padding;
+}
+
+/** 末端最新时间优先保留；中间刻度与首末/已选刻度重叠时跳过。 */
+function spaceXTicks(ticks: XTick[]): XTick[] {
+  if (ticks.length <= 1) {
+    return ticks.map(tick => ({
+      ...tick,
+      anchor: tick.index === 0 ? 'start' as const : 'end' as const
+    }));
+  }
+  const sorted = [...ticks].sort((left, right) => left.x - right.x);
+  const first = sorted[0];
+  const last = sorted[sorted.length - 1];
+  const firstOverlapLast = xTicksOverlap(first, last);
+  const chosen: XTick[] = [];
+  if (!firstOverlapLast) chosen.push(first);
+  const reserved = firstOverlapLast ? [last] : [first, last];
+  for (const tick of sorted.slice(1, -1)) {
+    const conflicts = [...reserved, ...chosen].some(item => xTicksOverlap(tick, item));
+    if (!conflicts) chosen.push(tick);
+  }
+  if (!firstOverlapLast) chosen.push(last);
+  return chosen;
+}
 
 function indexTicks(): XTick[] {
   const count = Math.min(8, visibleRows.value.length);

@@ -170,6 +170,16 @@ public class LedgerCalculationService {
         CashPosition account = cash.get(event.cashAccountId());
         AssetPosition position = assets.computeIfAbsent(event.assetId(), ignored -> new AssetPosition());
         BigDecimal amount = money(event.quantity().multiply(event.price()));
+        if ("OPEN".equals(event.action())) {
+            // 期初持仓是普通流水：只建立持仓成本，不产生现金结算。
+            BigDecimal fee = money(event.fee());
+            BigDecimal newQty = position.quantity.add(event.quantity());
+            BigDecimal newCost = money(position.costBasis.add(amount.add(fee)));
+            position.quantity = newQty;
+            position.costBasis = newCost;
+            position.avgCost = newQty.signum() == 0 ? BigDecimal.ZERO : newCost.divide(newQty, MONEY);
+            return;
+        }
         if ("BUY".equals(event.action())) {
             BigDecimal fee = money(event.fee());
             BigDecimal outflow = money(amount.add(fee));

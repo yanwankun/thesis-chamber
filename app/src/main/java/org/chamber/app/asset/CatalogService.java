@@ -83,11 +83,17 @@ public class CatalogService {
 
     public CatalogResponse defaultView(long userId, String q, String type, String state,
                                        int pageNo, int pageSize) {
-        return defaultView(userId, q, type, state, null, pageNo, pageSize);
+        return defaultView(userId, q, type, state, null, null, pageNo, pageSize);
     }
 
     public CatalogResponse defaultView(long userId, String q, String type, String state,
                                        String feedStatus, int pageNo, int pageSize) {
+        return defaultView(userId, q, type, state, feedStatus, null, pageNo, pageSize);
+    }
+
+    public CatalogResponse defaultView(long userId, String q, String type, String state,
+                                       String feedStatus, String sessionStatus,
+                                       int pageNo, int pageSize) {
         Map<String, Integer> customOrder = persistedCatalogOrder(userId);
         String normalizedType = normalizeOptional(type);
         if (normalizedType != null && sessions.assetClass(normalizedType).isEmpty()) {
@@ -104,12 +110,21 @@ public class CatalogService {
             throw new BizException(BizCode.PARAM_INVALID,
                     "feedStatus 只支持 ALL|ACTIVE|PAUSED|DISABLED");
         }
+        String normalizedSession = sessionStatus == null || sessionStatus.isBlank()
+                || "ALL".equalsIgnoreCase(sessionStatus)
+                ? "ALL" : sessionStatus.toUpperCase(Locale.ROOT);
+        if (!Set.of("ALL", "OPEN", "CLOSED").contains(normalizedSession)) {
+            throw new BizException(BizCode.PARAM_INVALID,
+                    "sessionStatus 只支持 ALL|OPEN|CLOSED");
+        }
+        LocalDateTime viewTime = LocalDateTime.now();
 
         Map<String, AstAsset> owned = new HashMap<>();
         assetMapper.selectList(new QueryWrapper<AstAsset>().eq("status", "ACTIVE"))
                 .forEach(asset -> owned.put(key(asset.getMarketCode(), asset.getSymbol()), asset));
 
-        record Row(CatalogResponse.CatalogItem item, int order, Integer sortNo, String symbol) {}
+        record Row(CatalogResponse.CatalogItem item, int order, Integer sortNo, String symbol,
+                   boolean sessionOpen) {}
         List<Row> rows = new ArrayList<>();
 
         // 目录行是默认主数据；enabled=0 不再作为候选，但活跃用户资产缺失目录时仍回显 catalogMiss。
@@ -123,8 +138,10 @@ public class CatalogService {
             }
             String derived = deriveState(owned, market, instrument.getState(), instrument.getMarketCode(), instrument.getSymbol());
             AstAsset asset = owned.get(key(instrument.getMarketCode(), instrument.getSymbol()));
+            boolean sessionOpen = sessions.resolve(
+                    instrument.getMarketCode(), instrument.getAssetType(), viewTime).open();
             rows.add(new Row(toItem(market, instrument, asset, derived, false), order(derived),
-                    instrument.getSortNo(), instrument.getSymbol()));
+                    instrument.getSortNo(), instrument.getSymbol(), sessionOpen));
         }
         Set<String> catalogKeys = new HashSet<>();
         instrumentMapper.selectList(null).forEach(item -> catalogKeys.add(key(item.getMarketCode(), item.getSymbol())));
@@ -136,7 +153,10 @@ public class CatalogService {
             if (market == null) {
                 continue;
             }
-            rows.add(new Row(toItem(market, null, asset, "IN_USE", true), 0, Integer.MAX_VALUE, asset.getSymbol()));
+            boolean sessionOpen = sessions.resolve(
+                    asset.getMarketCode(), market.getClassCode(), viewTime).open();
+            rows.add(new Row(toItem(market, null, asset, "IN_USE", true), 0, Integer.MAX_VALUE,
+                    asset.getSymbol(), sessionOpen));
         }
 
         String keyword = q == null ? "" : q.trim().toLowerCase(Locale.ROOT);
@@ -150,8 +170,11 @@ public class CatalogService {
                 .filter(row -> "ALL".equals(normalizedState) || row.item().state().equals(normalizedState))
                 .filter(row -> "ALL".equals(normalizedFeed)
                         || Objects.equals(row.item().feedStatus(), normalizedFeed))
+                .filter(row -> "ALL".equals(normalizedSession)
+                        || ("OPEN".equals(normalizedSession) ? row.sessionOpen() : !row.sessionOpen()))
                 .sorted(Comparator
-                        .<Row, Integer>comparing(row -> customOrder.getOrDefault(orderKey(row.item()), Integer.MAX_VALUE))
+                        .comparing((Row row) -> row.sessionOpen(), Comparator.reverseOrder())
+                        .thenComparing(row -> customOrder.getOrDefault(orderKey(row.item()), Integer.MAX_VALUE))
                         .thenComparingInt(Row::order)
                         .thenComparing(row -> row.sortNo(), Comparator.naturalOrder())
                         .thenComparing(row -> row.symbol()))
@@ -165,7 +188,7 @@ public class CatalogService {
         int to = Math.min(from + pageSize, filtered.size());
         List<CatalogResponse.CatalogItem> items = filtered.subList(from, to).stream()
                 .map(Row::item)
-                .map(this::withLatestPrice)
+                .map(item -> withLatestPrice(item, viewTime))
                 .toList();
         List<String> orderKeys = persistedCatalogOrderKeys(userId);
         return new CatalogResponse(dictionaryTypes(), items, filtered.size(),
@@ -260,9 +283,9 @@ public class CatalogService {
                 null, null, null, null, null, null, null);
     }
 
-    /** 只对当前页补最近有效价；allowFetch=false，缺价不阻塞目录，也不会触发外部取价。 */
-    private CatalogResponse.CatalogItem withLatestPrice(CatalogResponse.CatalogItem item) {
-        LocalDateTime now = LocalDateTime.now();
+    /** 只对当前页补最近有效价；allowFetch=false，缺价不阻塞目录；实时价由前端批量接口异步刷新。 */
+    private CatalogResponse.CatalogItem withLatestPrice(CatalogResponse.CatalogItem item,
+                                                         LocalDateTime now) {
         boolean sessionOpen = sessions.resolve(
                 item.marketCode(), item.assetType(), now).open();
         String lastPrice = null;

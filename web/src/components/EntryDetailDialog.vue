@@ -128,7 +128,7 @@ async function load(): Promise<void> {
 
 function kindText(value: unknown): string {
   const map: Record<string, string> = {
-    BUY: '买入', SELL: '卖出', DEPOSIT: '入金', WITHDRAW: '出金', REVERSE: '红冲', OPENING: '开户注资'
+    BUY: '买入', SELL: '卖出', OPEN: '期初持仓', DEPOSIT: '入金', WITHDRAW: '出金', REVERSE: '红冲', OPENING: '开户注资'
   };
   return map[String(value)] ?? String(value);
 }

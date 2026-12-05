@@ -92,6 +92,7 @@ public class AssetController {
                                        @RequestParam(required = false) String type,
                                        @RequestParam(required = false) String state,
                                        @RequestParam(required = false) String feedStatus,
+                                       @RequestParam(required = false) String sessionStatus,
                                        @RequestParam(defaultValue = "1") int pageNo,
                                        @RequestParam(defaultValue = "50") int pageSize) {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
@@ -100,7 +101,8 @@ public class AssetController {
         }
         if ("DICTIONARY".equalsIgnoreCase(view)) {
             requireRole(principal, "ADMIN");
-            List<String> forbidden = List.of("q", "type", "state", "feedStatus", "pageNo", "pageSize");
+            List<String> forbidden = List.of(
+                    "q", "type", "state", "feedStatus", "sessionStatus", "pageNo", "pageSize");
             if (forbidden.stream().anyMatch(request.getParameterMap()::containsKey)) {
                 throw new BizException(BizCode.PARAM_INVALID, "字典视图不支持标的搜索、分页和持仓筛选参数");
             }
@@ -110,7 +112,7 @@ public class AssetController {
         int safePage = Math.max(1, pageNo);
         int safeSize = Math.min(Math.max(1, pageSize), 200);
         CatalogResponse response = catalogService.defaultView(
-                principal.userId(), q, type, state, feedStatus, safePage, safeSize);
+                principal.userId(), q, type, state, feedStatus, sessionStatus, safePage, safeSize);
         return ok(response);
     }
 

@@ -9,6 +9,7 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.chamber.app.asset.AstAssetMapper;
 import org.chamber.app.fx.FxRateSyncService;
 import org.chamber.app.valuation.HourlyValuationWorker;
@@ -35,8 +36,9 @@ import org.springframework.transaction.annotation.Transactional;
 public class KlineBackfillWorker {
     private static final Logger log = LoggerFactory.getLogger(KlineBackfillWorker.class);
     private static final ZoneId ZONE = ZoneId.of("Asia/Shanghai");
-    private static final int INITIAL_HISTORY_DAYS = 365;
-    private static final List<String> INITIAL_INTERVALS = List.of("1D", "1H", "4H");
+    private static final Instant FULL_HISTORY_FROM = Instant.EPOCH;
+    private static final String FULL_HISTORY_CONFIG_PREFIX = "kline_full_history:";
+    private static final List<String> INITIAL_INTERVALS = List.of("1D", "1H", "5M", "4H");
 
     private final AstAssetMapper assetMapper;
     private final MktMarketMapper marketMapper;
@@ -49,6 +51,8 @@ public class KlineBackfillWorker {
     private final FxRateSyncService fxRateSyncService;
     private final boolean enabled;
     private final boolean initialSyncEnabled;
+    /** 初始回补扫描互斥标记：上一轮未结束时跳过本轮，避免重复拉全量。 */
+    private final AtomicBoolean initialScanRunning = new AtomicBoolean(false);
 
     public KlineBackfillWorker(AstAssetMapper assetMapper,
                                MktMarketMapper marketMapper,
@@ -74,6 +78,12 @@ public class KlineBackfillWorker {
         this.initialSyncEnabled = initialSyncEnabled;
     }
 
+    @Scheduled(cron = "${market.kline.five-minute-cron:0 */5 * * * *}", zone = "Asia/Shanghai")
+    public void fiveMinute() {
+        // 拉最近两小时，覆盖定时任务延迟以及尚未收盘的 5 分钟桶。
+        sync("5M", 2, "fiveMinute");
+    }
+
     @Scheduled(cron = "${market.kline.hourly-cron:0 5 * * * *}", zone = "Asia/Shanghai")
     public void hourly() {
         sync("1H", 2, "hourly");
@@ -87,6 +97,12 @@ public class KlineBackfillWorker {
     @Scheduled(cron = "${market.kline.daily-cron:0 10 16 * * *}", zone = "Asia/Shanghai")
     public void daily() {
         sync("1D", 5, "daily");
+    }
+
+    /** UTC 日线在北京时间 08:00 收盘；立即刷新上一根 closed 状态并写入新的进行中日线。 */
+    @Scheduled(cron = "${market.kline.daily-boundary-cron:0 10 8 * * *}", zone = "Asia/Shanghai")
+    public void dailyBoundaryRefresh() {
+        sync("1D", 2, "dailyBoundaryRefresh");
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -103,6 +119,8 @@ public class KlineBackfillWorker {
                     ? upper.minusHours(168) : watermark;
             boolean completed = true;
             if (!from.isAfter(upper)) {
+                // 启动即修复跨过 UTC 日界后仍停留为 closed=false 的旧日线，并补建最新进行中日线。
+                sync("1D", 24, "startupDailyRefresh");
                 for (LocalDate date = from.toLocalDate(); !date.isAfter(upper.toLocalDate()); date = date.plusDays(1)) {
                     completed &= fxRateSyncService.sync(date);
                 }
@@ -124,15 +142,29 @@ public class KlineBackfillWorker {
         }
     }
 
-    /** 应用启动时补偿历史上已创建但尚未落库 K 线的资产。 */
+    /** 启动时回填未完成全量初始化的资产；完成标记避免每次重启都重拉全部历史。 */
     @EventListener(ApplicationReadyEvent.class)
     @Async("klineTaskExecutor")
-    public void backfillAssetsWithoutKlines() {
-        if (!initialSyncEnabled) {
+    public void backfillAssetsWithoutFullHistory() {
+        retryAssetsWithoutFullHistory("startup");
+    }
+
+    /** 定时补偿：首轮回补被 WAF/网络瞬时故障打断的资产每 30 分钟自动重试，无需重启。 */
+    @Scheduled(cron = "${market.kline.initial-retry-cron:0 */30 * * * *}", zone = "Asia/Shanghai")
+    @Async("klineTaskExecutor")
+    public void scheduledInitialBackfillRetry() {
+        retryAssetsWithoutFullHistory("scheduled-retry");
+    }
+
+    private void retryAssetsWithoutFullHistory(String trigger) {
+        if (!enabled || !initialSyncEnabled) {
+            return;
+        }
+        if (!initialScanRunning.compareAndSet(false, true)) {
             return;
         }
         try {
-            // 自愈触发：无任何 K 线；或 1H 断更超 96 小时；或 UTC 7x24 市场（币安）近 7 天 1H 覆盖不足 / 有 1H 无 1D。
+            // 触发：未做全量初始化；无任何 K 线；1H 断更超 96 小时；或 UTC 7x24 市场近 7 天覆盖不足。
             List<Map<String, Object>> assets = jdbc.queryForList("""
                     SELECT a.id, a.market_code, a.type, a.symbol, a.currency
                       FROM ast_asset a
@@ -140,6 +172,10 @@ public class KlineBackfillWorker {
                        AND a.feed_status = 'ACTIVE'
                        AND (
                            NOT EXISTS (
+                               SELECT 1 FROM sys_system_config c
+                                WHERE c.config_key = CONCAT('kline_full_history:', a.id)
+                           )
+                           OR NOT EXISTS (
                                SELECT 1 FROM mkt_kline k
                                 WHERE k.market_code = a.market_code
                                   AND k.symbol = a.symbol
@@ -175,13 +211,18 @@ public class KlineBackfillWorker {
                      ORDER BY a.id
                     """);
             for (Map<String, Object> row : assets) {
-                backfillRecentHistory(toRequest(row), "startup");
+                backfillAndMarkCompleted(toRequest(row), trigger);
+                paceBetweenSymbols();
             }
             List<Map<String, Object>> hourlyGaps = jdbc.queryForList("""
                     SELECT a.id, a.market_code, a.type, a.symbol, a.currency
                       FROM ast_asset a
                      WHERE a.status = 'ACTIVE'
                        AND a.feed_status = 'ACTIVE'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM sys_system_config c
+                            WHERE c.config_key = CONCAT('kline_full_history:', a.id)
+                       )
                        AND EXISTS (
                            SELECT 1 FROM mkt_kline k
                             WHERE k.market_code = a.market_code
@@ -196,7 +237,8 @@ public class KlineBackfillWorker {
                      ORDER BY a.id
                     """);
             for (Map<String, Object> row : hourlyGaps) {
-                backfillRecentHistory(toRequest(row), "startup-1h-gap");
+                backfillAndMarkCompleted(toRequest(row), trigger + "-1h-gap");
+                paceBetweenSymbols();
             }
             List<Map<String, Object>> fourHourGaps = jdbc.queryForList("""
                     SELECT a.market_code, a.type, a.symbol, a.currency
@@ -218,7 +260,7 @@ public class KlineBackfillWorker {
                      ORDER BY a.id
                     """);
             Instant to = Instant.now();
-            Instant from = to.minus(Duration.ofDays(INITIAL_HISTORY_DAYS));
+            Instant from = FULL_HISTORY_FROM;
             for (Map<String, Object> row : fourHourGaps) {
                 String marketCode = String.valueOf(row.get("market_code"));
                 if (!isEquityStockMarket(marketCode)) {
@@ -232,7 +274,18 @@ public class KlineBackfillWorker {
                         marketCode, row.get("symbol"), written);
             }
         } catch (Exception e) {
-            log.warn("initial kline backfill startup scan failed: {}", e.getMessage());
+            log.warn("initial kline backfill scan failed trigger={} reason={}", trigger, e.getMessage());
+        } finally {
+            initialScanRunning.set(false);
+        }
+    }
+
+    /** 每个标的之间轻微限速，降低连续请求触发行情源 WAF 的概率。 */
+    private static void paceBetweenSymbols() {
+        try {
+            Thread.sleep(300L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -240,14 +293,15 @@ public class KlineBackfillWorker {
     @Async("klineTaskExecutor")
     public void onAssetKlineBackfillRequested(AssetKlineBackfillRequested request) {
         if (initialSyncEnabled) {
-            backfillRecentHistory(request, "assetCreated");
+            backfillAndMarkCompleted(request, "assetCreated");
         }
     }
 
     /**
-     * 首轮尽量取最近 365 天；Provider 能力不足时保留其实际返回的全部区间数据。
+     * 首轮从 1970 年开始请求，保留 Provider 实际支持的最早桶至当前的全部数据。
+     * 不同标的上市时间不同，因此不强制统一起始日期，也不在服务端补造空桶。
      */
-    public boolean backfillRecentHistory(AssetKlineBackfillRequested request, String trigger) {
+    public boolean backfillFullHistory(AssetKlineBackfillRequested request, String trigger) {
         if (!initialSyncEnabled) {
             return false;
         }
@@ -266,10 +320,11 @@ public class KlineBackfillWorker {
         }
 
         Instant to = Instant.now();
-        Instant from = to.minus(Duration.ofDays(INITIAL_HISTORY_DAYS));
+        Instant from = FULL_HISTORY_FROM;
         boolean allOk = true;
         int dailyBars = 0;
         int hourlyBars = 0;
+        int fiveMinuteBars = 0;
         int nativeFourHourBars = 0;
         int derivedFourHourBars = 0;
 
@@ -296,19 +351,43 @@ public class KlineBackfillWorker {
             int written = syncInitialInterval(request, provider, interval, from, to, trigger);
             if (written < 0) {
                 allOk = false;
+            } else if ("1D".equals(interval) && written == 0) {
+                // 日线是全历史回填的完成依据；空响应不能写入完成标记，否则网络恢复后也不会重试。
+                allOk = false;
+                log.warn("initial daily K-line backfill returned no bars trigger={} market={} symbol={}",
+                        trigger, request.marketCode(), request.symbol());
             } else if ("1D".equals(interval)) {
                 dailyBars = written;
             } else if ("1H".equals(interval)) {
                 hourlyBars = written;
+            } else if ("5M".equals(interval)) {
+                fiveMinuteBars = written;
             } else {
                 nativeFourHourBars = written;
             }
         }
         log.info("initial kline backfill finished trigger={} market={} symbol={} from={} to={} "
-                        + "dailyBars={} hourlyBars={} derivedFourHourBars={} nativeFourHourBars={}",
+                        + "dailyBars={} hourlyBars={} fiveMinuteBars={} derivedFourHourBars={} nativeFourHourBars={}",
                 trigger, request.marketCode(), request.symbol(), from, to,
-                dailyBars, hourlyBars, derivedFourHourBars, nativeFourHourBars);
+                dailyBars, hourlyBars, fiveMinuteBars, derivedFourHourBars, nativeFourHourBars);
         return allOk;
+    }
+
+    private boolean backfillAndMarkCompleted(AssetKlineBackfillRequested request, String trigger) {
+        boolean completed = backfillFullHistory(request, trigger);
+        if (completed) {
+            String key = FULL_HISTORY_CONFIG_PREFIX + request.assetId();
+            SysSystemConfig marker = new SysSystemConfig();
+            marker.setConfigKey(key);
+            marker.setConfigValue(Instant.now().toString());
+            marker.setDescription("K线全量初始化完成（含5M）；日常任务只做增量同步");
+            try {
+                configMapper.insert(marker);
+            } catch (org.springframework.dao.DuplicateKeyException ignored) {
+                // 重复事件到来时保留首次完成时间即可。
+            }
+        }
+        return completed;
     }
 
     private int syncInitialInterval(AssetKlineBackfillRequested request, MarketDataProvider provider,

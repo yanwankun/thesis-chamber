@@ -17,7 +17,7 @@ import org.chamber.app.web.BizException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-/** 071：五档 K线查询；1H/4H/1D 读库，1M/1Y 由 1D 派生。 */
+/** 071：K 线查询；5M/1H/4H/1D 读库，1M/1Y 由 1D 派生。 */
 @Service
 public class KlineQueryService {
     private final AstAssetMapper assetMapper;
@@ -68,15 +68,14 @@ public class KlineQueryService {
     @SuppressWarnings({"unchecked", "rawtypes"})
     private List<MktKline> selectRows(AstAsset asset, String interval, Integer limit,
                                       LocalDateTime from, LocalDateTime to) {
-        if (limit != null && from != null) {
-            throw new BizException(BizCode.PARAM_INVALID, "limit 与 from 互斥");
-        }
+        // limit 单独用 → 最新 N 根；from/to 与 limit 同用 → 区间内最新 N 根（向前翻页）；
+        // 仅传 from/to 不传 limit → 区间全量，保留原语义。
         int safeLimit = limit == null ? 200 : limit;
-        if (safeLimit < 1 || safeLimit > 500) {
-            throw new BizException(BizCode.PARAM_INVALID, "limit 必须在 1..500");
+        if (safeLimit < 1 || safeLimit > 5000) {
+            throw new BizException(BizCode.PARAM_INVALID, "limit 必须在 1..5000");
         }
         if ("1M".equals(interval) || "1Y".equals(interval)) {
-            safeLimit = interval.equals("1M") ? Math.min(240, safeLimit * 21) : Math.min(2500, safeLimit * 250);
+            safeLimit = interval.equals("1M") ? Math.min(5000, safeLimit * 21) : Math.min(5000, safeLimit * 250);
         }
         QueryWrapper<MktKline> wrapper = new QueryWrapper<MktKline>()
                 .eq("market_code", asset.getMarketCode()).eq("symbol", asset.getSymbol());
@@ -87,16 +86,9 @@ public class KlineQueryService {
         }
         if (to != null) wrapper.le("bucket_start", to);
         if (from != null) wrapper.ge("bucket_start", from);
-        if (from == null) wrapper.last("LIMIT " + safeLimit);
+        if (limit != null || from == null) wrapper.last("LIMIT " + safeLimit);
         List<MktKline> selected = klineMapper.selectList(wrapper.orderByDesc("bucket_start"));
         java.util.Collections.reverse(selected);
-        if (from == null && ("1M".equals(interval) || "1Y".equals(interval))) {
-            int expected = limit == null ? 200 : limit;
-            if (selected.size() > expected * ("1Y".equals(interval) ? 370 : 32)) {
-                selected = selected.subList(selected.size() - expected * ("1Y".equals(interval) ? 370 : 32),
-                        selected.size());
-            }
-        }
         return selected;
     }
 
@@ -158,8 +150,8 @@ public class KlineQueryService {
             throw new BizException(BizCode.PARAM_INVALID, "interval 必填");
         }
         String interval = value.toUpperCase();
-        if (!List.of("1H", "4H", "1D", "1M", "1Y").contains(interval)) {
-            throw new BizException(BizCode.PARAM_INVALID, "interval 只支持 1H|4H|1D|1M|1Y");
+        if (!List.of("5M", "1H", "4H", "1D", "1M", "1Y").contains(interval)) {
+            throw new BizException(BizCode.PARAM_INVALID, "interval 只支持 5M|1H|4H|1D|1M|1Y");
         }
         return interval;
     }

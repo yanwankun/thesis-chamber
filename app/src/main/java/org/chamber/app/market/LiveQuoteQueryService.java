@@ -46,7 +46,7 @@ public class LiveQuoteQueryService {
         String capturedAt = null;
         Boolean stale = null;
         try {
-            PriceService.ResolvedPrice resolved = priceService.resolve(
+            PriceService.ResolvedPrice resolved = priceService.resolveLive(
                     asset.getMarketCode(), asset.getClassCode(), asset.getSymbol(),
                     asset.getCurrency(), LocalDateTime.now(), session.open());
             price = text(resolved.price(), asset.getType());

@@ -26,15 +26,16 @@ public final class OperationBucket {
         throw new BizException(BizCode.PARAM_INVALID, "granularity 只支持 1H|4H|DAY");
     }
 
-    /** K线自然桶；1M/1Y 在日表基础上月/年聚合。 */
+    /** K线自然桶；5M 按本地 5 分钟边界取整，1M/1Y 在日表基础上月/年聚合。 */
     public static LocalDateTime klineBucket(LocalDateTime at, String interval) {
         return switch (interval.toUpperCase()) {
+            case "5M" -> at.truncatedTo(ChronoUnit.MINUTES).minusMinutes(at.getMinute() % 5);
             case "1H" -> at.truncatedTo(ChronoUnit.HOURS);
             case "4H" -> at.truncatedTo(ChronoUnit.HOURS).minusHours(at.getHour() % 4);
             case "1D" -> at.toLocalDate().atStartOfDay();
             case "1M" -> at.toLocalDate().withDayOfMonth(1).atStartOfDay();
             case "1Y" -> at.toLocalDate().withDayOfYear(1).atStartOfDay();
-            default -> throw new BizException(BizCode.PARAM_INVALID, "interval 只支持 1H|4H|1D|1M|1Y");
+            default -> throw new BizException(BizCode.PARAM_INVALID, "interval 只支持 5M|1H|4H|1D|1M|1Y");
         };
     }
 

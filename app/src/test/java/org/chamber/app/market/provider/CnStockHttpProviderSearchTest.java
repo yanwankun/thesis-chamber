@@ -8,7 +8,7 @@ import org.junit.jupiter.api.Test;
 
 class CnStockHttpProviderSearchTest {
     private final CnStockHttpProvider provider = new CnStockHttpProvider(
-            false, true, "", "", "", "", "", "", "", "",
+            false, true, "", "", "", "", "", "", "", "", "",
             new StaticMarketDataProvider());
 
     @Test
@@ -50,6 +50,63 @@ class CnStockHttpProviderSearchTest {
         });
     }
 
+    @Test
+    void parsesShanghaiShenzhenAndBeijingIndexesAndHonorsRequestedType() {
+        String body = """
+                {
+                  "QuotationCodeTable": {
+                    "Data": [
+                      {
+                        "Code": "000001",
+                        "Name": "上证指数",
+                        "Classify": "Index",
+                        "JYS": "1"
+                      },
+                      {
+                        "Code": "399001",
+                        "Name": "深证成指",
+                        "Classify": "Index",
+                        "JYS": "5",
+                        "MarketType": "2"
+                      },
+                      {
+                        "Code": "899050",
+                        "Name": "北证50",
+                        "Classify": "34",
+                        "JYS": "34"
+                      },
+                      {
+                        "Code": "600104",
+                        "Name": "上汽集团",
+                        "Classify": "AStock",
+                        "SecurityTypeName": "沪A"
+                      }
+                    ]
+                  }
+                }
+                """;
+
+        var all = provider.parseSearch(null, 20, body);
+        assertThat(all).extracting(item -> item.marketCode() + "/" + item.symbol())
+                .containsExactly(
+                        "SSE_INDEX/000001.SH", "SZSE_INDEX/399001.SZ", "BSE_INDEX/899050.BJ",
+                        "SSE/600104.SH");
+
+        var indexes = provider.parseSearch("INDEX", 20, body);
+        assertThat(indexes).extracting(item -> item.marketCode() + "/" + item.symbol())
+                .containsExactly(
+                        "SSE_INDEX/000001.SH", "SZSE_INDEX/399001.SZ", "BSE_INDEX/899050.BJ");
+        assertThat(indexes).allSatisfy(item -> {
+            assertThat(item.assetType()).isEqualTo("INDEX");
+            assertThat(item.currency()).isEqualTo("CNY");
+            assertThat(item.unit()).isEqualTo("点");
+            assertThat(item.provider()).isEqualTo("CnStockHttpProvider");
+        });
+
+        assertThat(provider.parseSearch("STOCK", 20, body))
+                .extracting(item -> item.symbol())
+                .containsExactly("600104.SH");
+    }
     @Test
     void filtersNonStockRowsAndHonorsLimit() {
         String body = """
@@ -147,12 +204,32 @@ class CnStockHttpProviderSearchTest {
     }
 
     @Test
+    void parsesAndAlignsEastMoneyFiveMinuteBars() {
+        String body = """
+                {
+                  "data": {
+                    "klines": [
+                      "2026-11-30 09:37,41.15,40.86,41.34,40.55,61080,249889021.00,1.92,-0.68,-0.28,0.39"
+                    ]
+                  }
+                }
+                """;
+
+        var result = provider.parseKline("5M", body);
+
+        assertThat(result).hasSize(1);
+        assertThat(result.get(0).intervalCode()).isEqualTo("5M");
+        assertThat(LocalDateTime.ofInstant(result.get(0).bucketStart(), java.time.ZoneId.of("Asia/Shanghai")))
+                .isEqualTo(LocalDateTime.of(2026, 11, 30, 9, 35));
+    }
+
+    @Test
     void parsesTencentHongKongDailyBars() {
         String body = """
                 {
                   "data": {
                     "hk09927": {
-                      "qfqday": [
+                      "day": [
                         ["2026-11-27", "24.580", "26.320", "26.500", "24.400", "1620300.000"],
                         ["2026-11-30", "26.680", "26.980", "27.280", "25.780", "1582600.00"]
                       ]
@@ -176,7 +253,7 @@ class CnStockHttpProviderSearchTest {
                 {
                   "data": {
                     "sh601127": {
-                      "qfqday": [
+                      "day": [
                         ["2026-11-27", "39.000", "41.140", "41.260", "38.860", "172773.000"],
                         ["2026-11-30", "41.150", "41.590", "41.860", "40.550", "184393"]
                       ]
@@ -193,6 +270,43 @@ class CnStockHttpProviderSearchTest {
         assertThat(result.get(1).low()).isEqualByComparingTo("40.550");
         assertThat(result.get(1).close()).isEqualByComparingTo("41.590");
         assertThat(result.get(1).volume()).isEqualByComparingTo("184393");
+    }
+
+    @Test
+    void prefersUnadjustedDayWhenTencentReturnsBothSeries() {
+        String body = """
+                {
+                  "data": {
+                    "sh600104": {
+                      "day": [["1997-12-01", "13.500", "12.900", "14.180", "12.800", "1000"]],
+                      "qfqday": [["1997-12-01", "-10.03", "-10.33", "-9.98", "-10.38", "1000"]]
+                    }
+                  }
+                }
+                """;
+
+        var result = provider.parseTencentDailyKline("1D", body);
+
+        assertThat(result).hasSize(1);
+        assertThat(result.get(0).open()).isEqualByComparingTo("13.500");
+        assertThat(result.get(0).low()).isEqualByComparingTo("12.800");
+    }
+
+    @Test
+    void rejectsForwardAdjustedDailyRowsWhenUnadjustedDayIsMissing() {
+        String body = """
+                {
+                  "data": {
+                    "sh600104": {
+                      "qfqday": [
+                        ["1997-12-01", "-10.03", "-10.33", "-9.98", "-10.38", "1000"]
+                      ]
+                    }
+                  }
+                }
+                """;
+
+        assertThat(provider.parseTencentDailyKline("1D", body)).isEmpty();
     }
 
     @Test

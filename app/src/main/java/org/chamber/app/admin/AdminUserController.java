@@ -79,6 +79,16 @@ public class AdminUserController {
         return ok(adminUserService.unfreeze(operator(), id, safeRequest(request), httpRequest));
     }
 
+    /** 解除登录失败锁定（locked_until / failed_attempts）。 */
+    @PostMapping("/{id}/unlock")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ApiResponse<AdminActionResponse> unlock(
+            @PathVariable long id,
+            @Valid @RequestBody(required = false) AdminActionRequest request,
+            HttpServletRequest httpRequest) {
+        return ok(adminUserService.unlock(operator(), id, safeRequest(request), httpRequest));
+    }
+
     /** 019 停用。 */
     @PostMapping("/{id}/disable")
     @PreAuthorize("hasRole('ADMIN')")

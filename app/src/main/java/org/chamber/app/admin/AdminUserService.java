@@ -103,6 +103,28 @@ public class AdminUserService {
         return transition(operator, targetId, UserStatus.ACTIVE, request, "UNFREEZE", httpRequest);
     }
 
+    // ---- 解除登录失败锁定 ----
+
+    /**
+     * 解除登录失败防暴力锁定（locked_until / failed_attempts），不改变 status。
+     * 冻结 / 停用走 unfreeze / enable；此方法专门处理连续密码错误导致的锁定。
+     */
+    @Transactional
+    public AdminActionResponse unlock(AuthenticatedUser operator, long targetId,
+                                      AdminActionRequest request, HttpServletRequest httpRequest) {
+        SysUser target = requireTargetUser(operator, targetId, httpRequest);
+        boolean wasLocked = target.getLockedUntil() != null;
+        target.setLockedUntil(null);
+        target.setFailedAttempts(0);
+        userMapper.updateById(target);
+        String ip = clientIp(httpRequest);
+        auditService.record(operator.userId(), operator.role(), targetId, "UNLOCK",
+                java.util.Map.of("lockedUntil", wasLocked ? target.getLockedUntil().toString() : ""),
+                java.util.Map.of("lockedUntil", ""),
+                "SUCCESS", request != null ? request.reason() : "解锁登录锁定", ip);
+        return toActionResponse(target);
+    }
+
     // ---- 019 停用与解封 ----
 
     @Transactional

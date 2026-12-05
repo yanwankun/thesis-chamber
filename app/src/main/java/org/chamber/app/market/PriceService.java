@@ -96,31 +96,7 @@ public class PriceService {
             MarketDataProvider provider = router.route(providerName);
             Optional<MarketDataProvider.Quote> fetched = provider.fetchQuote(marketCode, symbol);
             if (fetched.isPresent()) {
-                MarketDataProvider.Quote quote = fetched.get();
-                LocalDateTime capturedAt = LocalDateTime.from(quote.capturedAt().atZone(java.time.ZoneId.systemDefault()));
-                if (capturedAt.isAfter(at)) {
-                    capturedAt = at;
-                }
-                MktPriceSnapshot row = new MktPriceSnapshot();
-                row.setMarketCode(marketCode);
-                row.setSymbol(symbol);
-                row.setCurrency(currency);
-                row.setPrice(quote.price());
-                row.setCapturedAt(capturedAt);
-                row.setSource(provider.getClass().getSimpleName());
-                row.setStale(quote.stale() ? 1 : 0);
-                row.setProvider(providerName);
-                try {
-                    snapshotMapper.insert(row);
-                } catch (DuplicateKeyException ignored) {
-                    // 并发取价已有同刻全局快照，读取现值保证同标的同用户共用同一输入。
-                    MktPriceSnapshot concurrent = selectOne(marketCode, symbol, capturedAt);
-                    if (concurrent != null) {
-                        return new ResolvedPrice(marketCode, symbol, concurrent.getPrice(), capturedAt,
-                                concurrent.getStale() == 1, true);
-                    }
-                }
-                return new ResolvedPrice(marketCode, symbol, quote.price(), capturedAt, quote.stale(), false);
+                return storeFetchedQuote(fetched.get(), marketCode, symbol, currency, providerName, provider.getClass().getSimpleName(), at);
             }
         }
 
@@ -129,6 +105,57 @@ public class PriceService {
                 : "最近报价超出沿用窗口: " + latest.getCapturedAt());
     }
 
+    /**
+     * K 线页专用：交易中优先取 Provider 实时价，绕开当前未收盘 1H 桶；
+     * Provider 不可用时仍回退普通 resolve，避免页面因一次外呼失败无价。
+     */
+    public ResolvedPrice resolveLive(String marketCode, String classCode, String symbol,
+                                     String currency, LocalDateTime at, boolean allowFetch) {
+        if (allowFetch) {
+            MktMarket market = marketMapper.selectById(marketCode);
+            String providerName = market == null ? null : market.getProvider();
+            MarketDataProvider provider = router.route(providerName);
+            if (provider.capabilities().quote()) {
+                Optional<MarketDataProvider.Quote> fetched = provider.fetchQuote(marketCode, symbol);
+                if (fetched.isPresent()
+                        && marketCode.equals(fetched.get().marketCode())
+                        && symbol.equals(fetched.get().symbol())) {
+                    return storeFetchedQuote(fetched.get(), marketCode, symbol, currency, providerName, provider.getClass().getSimpleName(), at);
+                }
+            }
+        }
+        // 休市列表/图尾价允许使用超过 24h 的本地收盘价，前端已用 sessionOpen/stale 标记陈旧。
+        return resolve(marketCode, classCode, symbol, currency, at, false, !allowFetch);
+    }
+
+    private ResolvedPrice storeFetchedQuote(MarketDataProvider.Quote quote, String marketCode,
+                                            String symbol, String currency, String providerName, String source,
+                                            LocalDateTime at) {
+        LocalDateTime capturedAt = LocalDateTime.from(quote.capturedAt().atZone(java.time.ZoneId.systemDefault()));
+        if (capturedAt.isAfter(at)) {
+            capturedAt = at;
+        }
+        MktPriceSnapshot row = new MktPriceSnapshot();
+        row.setMarketCode(marketCode);
+        row.setSymbol(symbol);
+        row.setCurrency(currency);
+        row.setPrice(quote.price());
+        row.setCapturedAt(capturedAt);
+        row.setSource(source);
+        row.setStale(quote.stale() ? 1 : 0);
+        row.setProvider(providerName);
+        try {
+            snapshotMapper.insert(row);
+        } catch (DuplicateKeyException ignored) {
+            // 并发取价已有同刻全局快照，读取现值保证同标的同用户共用同一输入。
+            MktPriceSnapshot concurrent = selectOne(marketCode, symbol, capturedAt);
+            if (concurrent != null) {
+                return new ResolvedPrice(marketCode, symbol, concurrent.getPrice(), capturedAt,
+                        concurrent.getStale() == 1, true);
+            }
+        }
+        return new ResolvedPrice(marketCode, symbol, quote.price(), capturedAt, quote.stale(), false);
+    }
     /** 历史回补预筛：只检查本地已有输入，不触发 Provider 或缺价告警。 */
     public boolean hasStoredPrice(String marketCode, String symbol, String currency, LocalDateTime at) {
         if (selectOne(marketCode, symbol, at) != null
@@ -247,5 +274,6 @@ public class PriceService {
                 .last("LIMIT 1"));
     }
 }
+
 
 

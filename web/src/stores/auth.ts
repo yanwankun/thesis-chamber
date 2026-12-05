@@ -1,7 +1,7 @@
 import { reactive } from 'vue';
 import { authApi, type LoginResult } from '../api/auth';
 import type { AuthUser } from '../api/types';
-import { clearStoredSession, getStoredToken, getStoredUser, setStoredSession } from '../api/client';
+import { clearStoredPrivacyToken, clearStoredSession, getStoredToken, getStoredUser, setStoredSession } from '../api/client';
 
 interface AuthState {
   token: string | null;
@@ -29,6 +29,7 @@ export function clearSession(): void {
   authState.token = null;
   authState.user = null;
   clearStoredSession();
+  clearStoredPrivacyToken();
 }
 
 export async function login(username: string, password: string): Promise<LoginResult> {

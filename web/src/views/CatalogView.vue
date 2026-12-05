@@ -3,7 +3,7 @@
     <header class="catalog-header">
       <div>
         <h1>资产目录</h1>
-        <p>维护可录入的资产标的清单。数量、均价与盈亏在持仓页；大类与市场字典在管理台基础字典。</p>
+        <p>系统已支持标的目录。数量、均价与盈亏在持仓页；大类与市场字典在管理台基础字典。</p>
       </div>
       <el-button @click="helpVisible = true">支持范围说明</el-button>
     </header>
@@ -14,7 +14,7 @@
         <b>{{ typeCount }} 类 / {{ marketCount }} 市场</b>
       </div>
       <div class="fact">
-        <span>已录入标的</span>
+        <span>已登记标的</span>
         <b>{{ usedCount }} 只</b>
       </div>
       <div class="fact">
@@ -22,7 +22,7 @@
         <b>{{ previewCount }} 只</b>
       </div>
       <div class="fact">
-        <span>可添加候选</span>
+        <span>可用候选</span>
         <b>{{ availableCount }} 只</b>
       </div>
       <div class="fact">
@@ -61,23 +61,32 @@
         </div>
       </div>
 
+      <label class="filter-field select-field session-field">
+        <span class="filter-label">交易时段</span>
+        <el-select v-hover-dismiss v-model="filters.sessionStatus" @change="resetAndLoad">
+          <el-option value="ALL" label="全部时段" />
+          <el-option value="OPEN" label="交易中" />
+          <el-option value="CLOSED" label="休市" />
+        </el-select>
+      </label>
+
       <label class="filter-field select-field">
-        <span class="filter-label">准入状态</span>
+        <span class="filter-label">登记状态</span>
         <el-select v-hover-dismiss v-model="filters.state" @change="resetAndLoad">
           <el-option value="ALL" label="全部状态" />
-          <el-option value="IN_USE" label="已录入" />
-          <el-option value="AVAILABLE" label="可添加" />
+          <el-option value="IN_USE" label="已登记" />
+          <el-option value="AVAILABLE" label="可用" />
           <el-option value="PREVIEW" label="演示扩展" />
         </el-select>
       </label>
 
       <label class="filter-field select-field">
-        <span class="filter-label">采集状态</span>
+        <span class="filter-label">估值参与状态</span>
         <el-select v-hover-dismiss v-model="filters.feedStatus" @change="resetAndLoad">
-          <el-option value="ALL" label="全部采集状态" />
-          <el-option value="ACTIVE" label="正常" />
-          <el-option value="PAUSED" label="暂时关闭" />
-          <el-option value="DISABLED" label="停用" />
+          <el-option value="ALL" label="全部参与状态" />
+          <el-option value="ACTIVE" label="正常计入" />
+          <el-option value="PAUSED" label="暂停估值" />
+          <el-option value="DISABLED" label="移出估值" />
         </el-select>
       </label>
     </section>
@@ -95,7 +104,7 @@
       <header class="panel-head">
         <div>
           <h2>标的清单</h2>
-          <p>共 {{ Number(result.total ?? 0) }} 条 / 全部 {{ counts.total }} 条 · 默认已录入在前，可长按拖动调整顺序（保存到数据库）</p>
+          <p>共 {{ Number(result.total ?? 0) }} 条 / 全部 {{ counts.total }} 条 · 交易中优先；可在交易中、休市各自分组内长按拖动调整顺序（保存到数据库）</p>
         </div>
         <el-button @click="openManual">新增标的</el-button>
       </header>
@@ -112,10 +121,10 @@
                 <th>计价币种</th>
                 <th class="align-right">最新价</th>
                 <th class="align-right">涨跌幅</th>
-                <th>准入状态</th>
-                <th>采集状态</th>
+                <th>登记状态</th>
+                <th>估值参与状态</th>
                 <th class="align-right">当前持仓</th>
-                <th class="align-right action-cell">操作</th>
+                <th class="action-cell">操作</th>
               </tr>
             </thead>
             <TransitionGroup tag="tbody" name="catalog-move">
@@ -179,20 +188,18 @@
                   </template>
                   <span v-else class="muted">—</span>
                 </td>
-                <td class="align-right action-cell">
+                <td class="action-cell">
                   <div class="row-actions">
                     <el-button size="small" @click="openFavorite(item)">收藏</el-button>
-                    <template v-if="item.state === 'IN_USE'">
+                    <template v-if="item.state === 'IN_USE' || item.state === 'AVAILABLE'">
                       <el-button size="small" @click="goMarket(item)">K线</el-button>
                       <el-button size="small" @click="openDetail(item)">详情</el-button>
-                      <el-button size="small" @click="openEdit(item)">修改</el-button>
+                      <el-button
+                        v-if="item.state === 'IN_USE'"
+                        size="small"
+                        @click="openEdit(item)"
+                      >修改</el-button>
                     </template>
-                    <el-button
-                      v-else-if="item.state === 'AVAILABLE'"
-                      size="small"
-                      type="primary"
-                      @click="openAdd(item)"
-                    >录入</el-button>
                     <el-button v-else size="small" @click="openPreviewHelp(item)">查看说明</el-button>
                   </div>
                 </td>
@@ -254,21 +261,19 @@
               >{{ changeText(item.priceChangeRate) }}</span>
               <span v-else>—</span>
               ·
-              {{ hasPosition(item) ? '当前持仓 ' + formatPosition(item.quantity) + ' ' + (item.unit ?? '') : '尚未录入' }}
+              {{ hasPosition(item) ? '当前持仓 ' + formatPosition(item.quantity) + ' ' + (item.unit ?? '') : '尚未登记' }}
             </div>
             <div class="card-actions">
               <el-button size="small" @click="openFavorite(item)">收藏</el-button>
-              <template v-if="item.state === 'IN_USE'">
+              <template v-if="item.state === 'IN_USE' || item.state === 'AVAILABLE'">
                 <el-button size="small" @click="goMarket(item)">K线</el-button>
                 <el-button size="small" @click="openDetail(item)">详情</el-button>
-                <el-button size="small" @click="openEdit(item)">修改</el-button>
+                <el-button
+                  v-if="item.state === 'IN_USE'"
+                  size="small"
+                  @click="openEdit(item)"
+                >修改</el-button>
               </template>
-              <el-button
-                v-else-if="item.state === 'AVAILABLE'"
-                size="small"
-                type="primary"
-                @click="openAdd(item)"
-              >录入</el-button>
               <el-button v-else size="small" @click="openPreviewHelp(item)">查看说明</el-button>
             </div>
             </article>
@@ -289,7 +294,7 @@
       </template>
 
       <footer class="panel-foot">
-        「准入状态」= 已录入（持仓页有数量与快照，可看行情）/ 可添加（规则允许但未录入，生产提示「先录入，再查看行情」）/ 演示扩展（V1 类型枚举未覆盖，提示「V1 暂未支持」，模拟 K 线仅在本离线原型）。「采集状态」只对已录入标的生效：正常=取价并算收益；暂时关闭=停止取新价、收益冻结、仍按最后有效价计入估值；停用=停止取价与收益并从估值范围移出，三档都不删历史数据。列表展示最近有效价，但不含涨跌，避免被当成行情接口使用。
+        「登记状态」= 已登记（已在项目池，可记账并维护估值参与状态）/ 可用（系统已配置，可直接看 K 线和详情）/ 演示扩展（V1 类型枚举未覆盖，提示「V1 暂未支持」，模拟 K 线仅在本离线原型）。「估值参与状态」只对已登记标的生效：正常计入=取价并算收益；暂停估值=不取新价、收益冻结、仍按最后有效价计入估值；移出估值=不再计入估值与对账，三档都不删历史数据。列表展示最近有效价，但不含涨跌，避免被当成行情接口使用。
       </footer>
     </section>
 
@@ -346,8 +351,8 @@
             <el-descriptions-item label="单位">{{ detailDialog.item.unit ?? '—' }}</el-descriptions-item>
             <el-descriptions-item label="行情源">{{ detailDialog.item.provider ?? '—' }}</el-descriptions-item>
 
-            <el-descriptions-item label="准入状态">{{ stateText(detailDialog.item.state) }}</el-descriptions-item>
-            <el-descriptions-item label="采集状态">{{ feedText(detailDialog.item.feedStatus) }}</el-descriptions-item>
+            <el-descriptions-item label="登记状态">{{ stateText(detailDialog.item.state) }}</el-descriptions-item>
+            <el-descriptions-item label="估值参与状态">{{ feedText(detailDialog.item.feedStatus) }}</el-descriptions-item>
             <el-descriptions-item label="当前持仓">
               {{ hasPosition(detailDialog.item)
                 ? formatPosition(detailDialog.item.quantity) + ' ' + (detailDialog.item.unit ?? '')
@@ -414,10 +419,10 @@
     >
       <p class="dialog-lead">类型、精度与取价口径</p>
       <ul class="support-list">
-        <li><b>准入状态</b>：已录入标的可在持仓页查看数量与快照；可添加标的需要先录入，之后才能查看行情；演示扩展仅展示规则，V1 暂不支持。</li>
+        <li><b>登记状态</b>：已登记标的可在持仓页查看数量与快照；可用标的可直接看 K 线和详情；记账或期初持仓时会自动登记；演示扩展仅展示规则，V1 暂不支持。</li>
         <li><b>资产类型</b>：以服务端下发的资产大类与市场字典为准。股票、贵金属、加密货币、场内基金和现金账户的上限与精度不同。</li>
-        <li><b>行情源</b>：由市场与 Provider 路由决定；本页只展示身份、币种、单位与采集状态，不返回价格、涨跌或成交量。</li>
-        <li><b>采集状态</b>：已录入标的可在「修改」里切换正常 / 暂时关闭 / 停用。暂时关闭停止取新价、收益冻结、仍按最后有效价计入估值；停用则从估值与对账范围移出。三档都不删历史 K 线与收益快照。</li>
+        <li><b>行情源</b>：由市场与 Provider 路由决定；本页只展示身份、币种、单位与估值参与状态，不返回价格、涨跌或成交量。</li>
+        <li><b>估值参与状态</b>：已登记标的可在「修改」里切换正常计入 / 暂停估值 / 移出估值。暂停估值不取新价、收益冻结、仍按最后有效价计入估值；移出估值则不再参与估值与对账。三档都不删历史 K 线与收益快照。</li>
       </ul>
       <div class="dialog-note">
         新增类型需要增加 Provider 实现与路由，不改变估值计算逻辑；但新增类型枚举属于数据模型变更，需要同步校验规则、快照唯一键与历史数据兼容性。
@@ -462,6 +467,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 import type { ComponentPublicInstance } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
+import { ApiError } from '../api/client';
 import AssetDialog from '../components/AssetDialog.vue';
 import Pager from '../components/Pager.vue';
 import { assetApi, ledgerApi, personalApi } from '../api/endpoints';
@@ -534,6 +540,7 @@ const filters = reactive({
   type: '',
   state: 'ALL',
   feedStatus: 'ALL',
+  sessionStatus: 'ALL',
   pageNo: 1,
   pageSize: 10
 });
@@ -587,9 +594,11 @@ let pressSource: DragSource = 'table';
 const items = computed(() => toArray<CatalogItem>(result.value.items));
 const orderedItems = computed(() => {
   const ranks = orderRanks.value;
-  if (!ranks.size) return items.value;
   return items.value.map((item, index) => ({ item, index }))
     .sort((left, right) => {
+      const leftSessionRank = left.item.sessionOpen === true ? 0 : 1;
+      const rightSessionRank = right.item.sessionOpen === true ? 0 : 1;
+      if (leftSessionRank !== rightSessionRank) return leftSessionRank - rightSessionRank;
       const leftRank = ranks.get(catalogOrderKey(left.item)) ?? Number.MAX_SAFE_INTEGER;
       const rightRank = ranks.get(catalogOrderKey(right.item)) ?? Number.MAX_SAFE_INTEGER;
       if (leftRank !== rightRank) return leftRank - rightRank;
@@ -652,12 +661,70 @@ async function load(): Promise<void> {
       window.localStorage.removeItem(legacyCatalogStorageKey());
       result.value = await assetApi.catalog({ ...filters });
     }
+    void refreshLivePrices();
   } catch (error) {
     result.value = {};
     errorMessage.value = getErrorMessage(error, '资产目录加载失败');
   } finally {
     loading.value = false;
+    if (sessionReloadPending) {
+      sessionReloadPending = false;
+      resetAndLoad();
+    }
   }
+}
+
+let livePriceRequestId = 0;
+let livePriceTimer: number | undefined;
+let sessionReloadPending = false;
+
+/** 列表先渲染本地价，再异步批量拉实时价；失败保留当前值，不阻塞列表。 */
+async function refreshLivePrices(): Promise<void> {
+  const refs = items.value.map(item => ({
+    marketCode: String(item.marketCode ?? ''),
+    assetType: String(item.assetType ?? ''),
+    symbol: String(item.symbol ?? ''),
+    currency: String(item.currency ?? '')
+  })).filter(ref => ref.marketCode && ref.symbol);
+  if (!refs.length) return;
+  const requestId = ++livePriceRequestId;
+  try {
+    const updates = toArray<Record<string, any>>(await assetApi.livePrices({ assets: refs }));
+    if (requestId !== livePriceRequestId) return;
+    const previousSession = new Map(items.value.map(item => [livePriceKey(item), item.sessionOpen]));
+    const byKey = new Map(updates.map(row => [livePriceKey(row), row]));
+    const sessionChanged = updates.some(row => {
+      const previous = previousSession.get(livePriceKey(row));
+      return typeof row.sessionOpen === 'boolean' && previous !== row.sessionOpen;
+    });
+    result.value = {
+      ...result.value,
+      items: items.value.map(item => {
+        const row = byKey.get(livePriceKey(item));
+        if (!row) return item;
+        return {
+          ...item,
+          lastPrice: row.lastPrice ?? item.lastPrice,
+          priceAt: row.priceAt ?? item.priceAt,
+          priceStale: row.priceStale ?? item.priceStale,
+          sessionOpen: row.sessionOpen ?? item.sessionOpen,
+          prevClose: row.prevClose ?? item.prevClose,
+          prevCloseAt: row.prevCloseAt ?? item.prevCloseAt,
+          priceChangeRate: row.priceChangeRate ?? item.priceChangeRate
+        };
+      })
+    };
+    if (sessionChanged) {
+      if (loading.value) sessionReloadPending = true;
+      else resetAndLoad();
+    }
+  } catch {
+    // 实时价刷新失败不影响目录展示。
+  }
+}
+
+function livePriceKey(item: Record<string, any>): string {
+  return [item.marketCode, item.assetType, item.symbol, item.currency].join('|');
 }
 
 function resetAndLoad(): void {
@@ -844,6 +911,15 @@ function onDragMove(event: PointerEvent): void {
     return;
   }
 
+  const movingItem = dragItems.value[from];
+  const targetItem = dragItems.value[over];
+  if (movingItem && targetItem
+      && (movingItem.sessionOpen === true) !== (targetItem.sessionOpen === true)) {
+    dragOverIndex.value = -1;
+    dragOverSide.value = null;
+    return;
+  }
+
   // 悬停行先被“压扁”，跨过中线后才真正换位；这样有让位感，而不是瞬时跳变。
   dragOverIndex.value = over;
   dragOverSide.value = over > from ? 'down' : 'up';
@@ -892,8 +968,8 @@ function endDrag(): void {
 
 function stateText(value: unknown): string {
   return ({
-    IN_USE: '已录入',
-    AVAILABLE: '可添加',
+    IN_USE: '已登记',
+    AVAILABLE: '可用',
     PREVIEW: '演示扩展'
   } as Record<string, string>)[String(value)] ?? String(value ?? '—');
 }
@@ -909,8 +985,8 @@ function stateClass(value: unknown): string {
 function feedText(value: unknown): string {
   return ({
     ACTIVE: '正常',
-    PAUSED: '暂时关闭',
-    DISABLED: '停用'
+    PAUSED: '暂停估值',
+    DISABLED: '移出估值'
   } as Record<string, string>)[String(value)] ?? String(value ?? '—');
 }
 
@@ -1007,12 +1083,6 @@ function openManual(): void {
   assetDialog.visible = true;
 }
 
-function openAdd(item: CatalogItem): void {
-  resetDialog();
-  assetDialog.initial = { ...item };
-  assetDialog.visible = true;
-}
-
 function openEdit(item: CatalogItem): void {
   const assetId = Number(item.assetId);
   if (!Number.isFinite(assetId) || assetId <= 0) return;
@@ -1021,9 +1091,43 @@ function openEdit(item: CatalogItem): void {
   assetDialog.visible = true;
 }
 
+async function ensureCatalogAsset(item: CatalogItem): Promise<number> {
+  const existingAssetId = Number(item.assetId);
+  if (Number.isFinite(existingAssetId) && existingAssetId > 0) return existingAssetId;
+
+  const marketCode = String(item.marketCode ?? '').trim();
+  const symbol = String(item.symbol ?? '').trim();
+  const name = String(item.name ?? '').trim();
+  const currency = String(item.currency ?? '').trim();
+  if (!marketCode || !symbol || !name || !currency) {
+    throw new Error('该标的缺少身份字段，暂不能打开详情');
+  }
+  try {
+    const created = toRecord(await assetApi.create({ marketCode, symbol, name, currency }));
+    const assetId = Number(created.id);
+    if (!Number.isFinite(assetId) || assetId <= 0) throw new Error('标的登记成功但响应缺少 ID');
+    item.assetId = assetId;
+    return assetId;
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 4008) {
+      const assetId = Number(toRecord(error.data).existingAssetId);
+      if (Number.isFinite(assetId) && assetId > 0) {
+        item.assetId = assetId;
+        return assetId;
+      }
+    }
+    throw error;
+  }
+}
+
 async function openDetail(item: CatalogItem): Promise<void> {
-  const assetId = Number(item.assetId);
-  if (!Number.isFinite(assetId) || assetId <= 0) return;
+  let assetId: number;
+  try {
+    assetId = await ensureCatalogAsset(item);
+  } catch (error) {
+    ElMessage.error(getErrorMessage(error, '标的登记失败'));
+    return;
+  }
 
   const requestId = ++detailRequestId;
   detailDialog.item = { ...item };
@@ -1138,8 +1242,13 @@ async function confirmFavorite(): Promise<void> {
 }
 
 async function goMarket(item: CatalogItem): Promise<void> {
-  const assetId = Number(item.assetId);
-  if (!Number.isFinite(assetId) || assetId <= 0) return;
+  let assetId: number;
+  try {
+    assetId = await ensureCatalogAsset(item);
+  } catch (error) {
+    ElMessage.error(getErrorMessage(error, '标的登记失败'));
+    return;
+  }
   await router.push({ path: '/market/' + assetId, query: { source: 'catalog' } });
 }
 
@@ -1150,9 +1259,14 @@ function openPreviewHelp(_item: CatalogItem): void {
 onMounted(() => {
   void load();
   void loadFavoriteGroups();
+  // 目录页常驻时每 15 秒刷新一次当前页实时价。
+  livePriceTimer = window.setInterval(() => {
+    if (!loading.value) void refreshLivePrices();
+  }, 15000);
 });
 
 onBeforeUnmount(() => {
+  if (livePriceTimer !== undefined) window.clearInterval(livePriceTimer);
   if (searchTimer !== undefined) window.clearTimeout(searchTimer);
   cancelPress();
   endDrag();
@@ -1272,6 +1386,7 @@ onBeforeUnmount(() => {
 
 .filter-panel {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   gap: 12px;
   margin-top: 18px;
@@ -1301,7 +1416,7 @@ onBeforeUnmount(() => {
 }
 
 .select-field {
-  flex: 0 0 160px;
+  flex: 0 0 150px;
 }
 
 .type-tabs {
@@ -1854,7 +1969,10 @@ onBeforeUnmount(() => {
   }
 
   .card-actions {
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(4, max-content);
+    justify-content: start;
+    align-items: center;
     gap: 6px;
     margin-top: 10px;
   }
@@ -1869,5 +1987,8 @@ onBeforeUnmount(() => {
   }
 }
 </style>
+
+
+
 
 

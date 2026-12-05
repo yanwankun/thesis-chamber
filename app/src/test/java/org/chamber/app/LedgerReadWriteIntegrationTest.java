@@ -110,6 +110,7 @@ class LedgerReadWriteIntegrationTest {
                 ASSET_ID, HK_ASSET_ID, CRYPTO_ASSET_ID, WATCH_ASSET_ID, OTHER_TENANT_ASSET_ID);
         jdbc.update("DELETE FROM sys_user WHERE id IN (?, ?)", USER_ID, OTHER_USER_ID);
         jdbc.update("DELETE FROM mkt_price_snapshot WHERE market_code = 'SSE' AND symbol = '600519.SH'");
+        jdbc.update("DELETE FROM mkt_price_snapshot WHERE market_code = 'SSE' AND symbol = '600000.SH'");
         jdbc.update("DELETE FROM mkt_kline WHERE market_code = 'SSE' AND symbol = '600519.SH' "
                 + "AND interval_code = '1H' AND source = 'TEST'");
         jdbc.update("DELETE FROM mkt_fx_rate WHERE base_ccy = 'HKD' AND quote_ccy = 'CNY'");
@@ -143,9 +144,13 @@ class LedgerReadWriteIntegrationTest {
 
     /** 落库报价，保证重放不依赖外部行情源。 */
     private void seedPrice(String at, String price) {
+        seedPrice(at, "600519.SH", price);
+    }
+
+    private void seedPrice(String at, String symbol, String price) {
         MktPriceSnapshot row = new MktPriceSnapshot();
         row.setMarketCode("SSE");
-        row.setSymbol("600519.SH");
+        row.setSymbol(symbol);
         row.setCurrency("CNY");
         row.setPrice(new BigDecimal(price));
         row.setCapturedAt(LocalDateTime.parse(at));
@@ -346,19 +351,19 @@ class LedgerReadWriteIntegrationTest {
 
     @Test
     void updateCashAccountEnforcesUniqueNameAndDerivedBalance() {
-        cashAccountService.update(ACCOUNT_ID, new CashAccountService.UpdateRequest("招商主账户", null, null));
+        cashAccountService.update(ACCOUNT_ID, new CashAccountService.UpdateRequest("招商主账户", null, null, null, null));
         assertThat(cashAccountService.list().get("total")).isEqualTo(2);
 
         // 改名撞名 → 4018
         assertThatThrownBy(() -> cashAccountService.update(OTHER_ACCOUNT_ID,
-                new CashAccountService.UpdateRequest("招商主账户", null, null)))
+                new CashAccountService.UpdateRequest("招商主账户", null, null, null, null)))
                 .isInstanceOfSatisfying(BizException.class,
                         error -> assertThat(error.bizCode()).isEqualTo(BizCode.ACCOUNT_NAME_EXISTS));
 
         // 已有流水的账户期初不可直改（余额由账本驱动）
         commandService.submitCashFlow(key("flow-before-update"), deposit(100, "2026-11-23T09:00:00"));
         assertThatThrownBy(() -> cashAccountService.update(ACCOUNT_ID,
-                new CashAccountService.UpdateRequest(null, BigDecimal.valueOf(9999), null)))
+                new CashAccountService.UpdateRequest(null, BigDecimal.valueOf(9999), null, null, null)))
                 .isInstanceOfSatisfying(BizException.class,
                         error -> assertThat(error.bizCode()).isEqualTo(BizCode.FIELD_IMMUTABLE));
     }
@@ -768,29 +773,68 @@ class LedgerReadWriteIntegrationTest {
     // ===== 063/064：校准上下文与提交 =====
 
     @Test
-    void calibrationContextBlocksWhenDayHasActivity() {
-        commandService.submitTrade(key("ctx-trade"), buy(10, 100, 0, "2026-11-23T09:35:00"));
+    void calibrationContextAllowsDayActivityAndValidatesSelectedSubjects() {
+        seedPrice(LocalDateTime.now().minusHours(1).withNano(0).toString(), "100");
+        commandService.submitTrade(key("ctx-trade"), buy(10, 100, 0,
+                LocalDate.now().atTime(9, 35).toString()));
 
-        // 11-23 无当日流水（今天 11-28）→ 可校准
+        // 上下文不再因用户当天有任意记账而全局冻结。
         Map<String, Object> context = calibrationService.context();
         assertThat((Boolean) context.get("canCalibrate")).isTrue();
+        assertThat(context.get("blockedCode")).isNull();
         assertThat(context.get("baselineAt")).isEqualTo(LocalDate.now().atStartOfDay());
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> cashRows = (List<Map<String, Object>>) context.get("cashAccounts");
         assertThat(cashRows).extracting(row -> row.get("cashAccountId"))
                 .containsExactly((long) ACCOUNT_ID, (long) OTHER_ACCOUNT_ID);
 
-        // 当日出入金 → 4027
+        // 但所选标的当日已有交易时仍拒绝，避免锚点后的交易叠加导致最终数量错误。
+        assertThatThrownBy(() -> calibrationService.calibrate(key("ctx-selected-trade"),
+                new CalibrationService.CalibrateRequest("盘点持仓", null, null,
+                        List.of(new CalibrationService.PositionInput(ASSET_ID, BigDecimal.TEN, BigDecimal.valueOf(101))),
+                        List.of())))
+                .isInstanceOfSatisfying(BizException.class,
+                        error -> assertThat(error.bizCode()).isEqualTo(BizCode.CALIBRATION_DAY_CONFLICT));
+
+        // 所选现金账户当日已有出入金时也拒绝。
         commandService.submitCashFlow(key("ctx-flow"),
                 new LedgerPublishService.CashFlowCommand(ACCOUNT_ID, "DEPOSIT",
                         BigDecimal.valueOf(100), LocalDateTime.now().withNano(0), null));
-        Map<String, Object> blocked = calibrationService.context();
-        assertThat((Boolean) blocked.get("canCalibrate")).isFalse();
-        assertThat(blocked.get("blockedCode")).isEqualTo("4027");
-        assertThatThrownBy(() -> calibrationService.calibrate(key("ctx-calibrate"),
-                new CalibrationService.CalibrateRequest("盘点", null, null,
-                        List.of(new CalibrationService.PositionInput(ASSET_ID, BigDecimal.TEN, BigDecimal.valueOf(101))),
+        assertThatThrownBy(() -> calibrationService.calibrate(key("ctx-selected-flow"),
+                new CalibrationService.CalibrateRequest("盘点现金", null, null,
+                        List.of(),
                         List.of(new CalibrationService.CashInput(ACCOUNT_ID, BigDecimal.valueOf(5000))))))
+                .isInstanceOfSatisfying(BizException.class,
+                        error -> assertThat(error.bizCode()).isEqualTo(BizCode.CALIBRATION_DAY_CONFLICT));
+    }
+
+    @Test
+    void positionCalibrationAllowsUnrelatedDayActivityAndBlocksSelectedAssetTrade() {
+        seedBoundaryAsset(WATCH_ASSET_ID, "SSE", "STOCK", "600000.SH", "零持仓期初标的", "CNY");
+        seedPrice(LocalDateTime.now().minusMinutes(1).withNano(0).toString(), "600000.SH", "20");
+        commandService.submitCashFlow(key("position-context-flow"),
+                new LedgerPublishService.CashFlowCommand(ACCOUNT_ID, "DEPOSIT",
+                        BigDecimal.valueOf(100), LocalDateTime.now().withNano(0), null));
+        assertThat((Boolean) calibrationService.context().get("canCalibrate")).isTrue();
+
+        Map<String, Object> result = calibrationService.calibrate(key("position-unrelated"),
+                new CalibrationService.CalibrateRequest("期初持仓", null, null,
+                        List.of(new CalibrationService.PositionInput(
+                                WATCH_ASSET_ID, BigDecimal.valueOf(5), BigDecimal.valueOf(20))),
+                        List.of()));
+        assertThat(result.get("recomputeStatus")).isEqualTo("PUBLISHED");
+        assertThat(jdbc.queryForObject("SELECT quantity FROM ast_asset WHERE id = ?",
+                BigDecimal.class, WATCH_ASSET_ID)).isEqualByComparingTo("5");
+
+        commandService.submitTrade(key("position-watch-buy"),
+                new LedgerPublishService.TradeCommand(WATCH_ASSET_ID, ACCOUNT_ID, "BUY",
+                        BigDecimal.ONE, BigDecimal.valueOf(10), BigDecimal.ZERO,
+                        LocalDate.now().atTime(9, 35), null));
+        assertThatThrownBy(() -> calibrationService.calibrate(key("position-selected-conflict"),
+                new CalibrationService.CalibrateRequest("再次覆盖", null, null,
+                        List.of(new CalibrationService.PositionInput(
+                                WATCH_ASSET_ID, BigDecimal.valueOf(6), BigDecimal.valueOf(21))),
+                        List.of())))
                 .isInstanceOfSatisfying(BizException.class,
                         error -> assertThat(error.bizCode()).isEqualTo(BizCode.CALIBRATION_DAY_CONFLICT));
     }
@@ -822,6 +866,46 @@ class LedgerReadWriteIntegrationTest {
                         BigDecimal.valueOf(99999), LocalDateTime.now().withNano(0), null)))
                 .isInstanceOfSatisfying(BizException.class,
                         error -> assertThat(error.bizCode()).isEqualTo(BizCode.CASH_INSUFFICIENT));
+    }
+
+    @Test
+    void openingPositionUsesBaselineWithoutCreatingTradeOrDebitingCash() {
+        // 期初持仓发布估值时需要一份仍在沿用窗口内的确定性报价。
+        seedPrice(LocalDateTime.now().minusHours(1).withNano(0).toString(), "100");
+        int tradeCountBefore = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM ast_trade WHERE user_id = ?", Integer.class, USER_ID);
+        BigDecimal cashBefore = jdbc.queryForObject(
+                "SELECT balance FROM ast_cash_account WHERE id = ?", BigDecimal.class, ACCOUNT_ID);
+
+        Map<String, Object> result = calibrationService.calibrate(key("opening-position"),
+                new CalibrationService.CalibrateRequest("系统启用前已有持仓", null, null,
+                        List.of(new CalibrationService.PositionInput(
+                                ASSET_ID, BigDecimal.valueOf(100), BigDecimal.valueOf(80.25))),
+                        List.of()));
+
+        assertThat(result.get("recomputeStatus")).isEqualTo("PUBLISHED");
+        assertThat(result.get("baselineAt")).isEqualTo(LocalDate.now().atStartOfDay());
+        assertThat(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM ast_trade WHERE user_id = ?", Integer.class, USER_ID))
+                .isEqualTo(tradeCountBefore);
+        assertThat(jdbc.queryForObject(
+                "SELECT balance FROM ast_cash_account WHERE id = ?", BigDecimal.class, ACCOUNT_ID))
+                .isEqualByComparingTo(cashBefore);
+        assertThat(jdbc.queryForObject(
+                "SELECT quantity FROM ast_asset WHERE id = ?", BigDecimal.class, ASSET_ID))
+                .isEqualByComparingTo("100");
+        assertThat(jdbc.queryForObject(
+                "SELECT avg_cost FROM ast_asset WHERE id = ?", BigDecimal.class, ASSET_ID))
+                .isEqualByComparingTo("80.25");
+        assertThat(jdbc.queryForObject(
+                "SELECT cost_basis FROM ast_asset WHERE id = ?", BigDecimal.class, ASSET_ID))
+                .isEqualByComparingTo("8025");
+        assertThat(jdbc.queryForObject(
+                "SELECT baseline_qty FROM ast_asset WHERE id = ?", BigDecimal.class, ASSET_ID))
+                .isEqualByComparingTo("100");
+        assertThat(jdbc.queryForObject(
+                "SELECT baseline_avg_cost FROM ast_asset WHERE id = ?", BigDecimal.class, ASSET_ID))
+                .isEqualByComparingTo("80.25");
     }
 
     // ===== 065：撤销最近校准 =====
@@ -951,6 +1035,10 @@ class LedgerReadWriteIntegrationTest {
         assertThat(items.get(0).get("marketValueCny")).isEqualTo("4200.00");
     }
 }
+
+
+
+
 
 
 

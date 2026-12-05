@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import org.chamber.app.market.MarketDataProvider;
 import org.springframework.beans.factory.annotation.Value;
@@ -32,6 +33,8 @@ public class CryptoHttpProvider implements MarketDataProvider {
     private static final String QUOTE_ASSET = "USDT";
     /** exchangeInfo 全量数千条，TTL 缓存避免搜索框每次输入都外呼。 */
     private static final Duration EXCHANGE_INFO_TTL = Duration.ofMinutes(10);
+    /** 盘口短时缓存：切标的/轮询高频调用命中缓存，避免每次外呼币安（国内经代理抖动可达秒级）。 */
+    private static final Duration ORDER_BOOK_TTL = Duration.ofSeconds(3);
 
     private final boolean enabled;
     private final MarketDataProvider fallback;
@@ -40,10 +43,17 @@ public class CryptoHttpProvider implements MarketDataProvider {
     private final Object exchangeInfoLock = new Object();
     private volatile CachedExchangeInfo exchangeInfoCache =
             new CachedExchangeInfo(List.of(), Instant.EPOCH);
+    private final Map<String, CachedOrderBook> orderBookCache = new ConcurrentHashMap<>();
 
     private record CachedExchangeInfo(List<InstrumentCandidate> spotSymbols, Instant loadedAt) {
         boolean fresh() {
             return Duration.between(loadedAt, Instant.now()).compareTo(EXCHANGE_INFO_TTL) < 0;
+        }
+    }
+
+    private record CachedOrderBook(OrderBook book, Instant loadedAt) {
+        boolean fresh() {
+            return Duration.between(loadedAt, Instant.now()).compareTo(ORDER_BOOK_TTL) < 0;
         }
     }
 
@@ -52,17 +62,20 @@ public class CryptoHttpProvider implements MarketDataProvider {
             @Value("${market.providers.crypto.base-url:https://api.binance.com}") String baseUrl,
             @Value("${market.providers.crypto.proxy-host:}") String proxyHost,
             @Value("${market.providers.crypto.proxy-port:7890}") int proxyPort,
+            @Value("${market.providers.crypto.connect-timeout-ms:800}") int connectTimeoutMs,
+            @Value("${market.providers.crypto.read-timeout-ms:1200}") int readTimeoutMs,
             MarketDataProvider fallback) {
         this.enabled = enabled;
         this.fallback = fallback;
-        this.restClient = buildRestClient(baseUrl, proxyHost, proxyPort);
+        this.restClient = buildRestClient(baseUrl, proxyHost, proxyPort, connectTimeoutMs, readTimeoutMs);
     }
 
     /** 境内直连币安通常被重置；配置了 proxy-host 时所有请求走该 HTTP 代理。 */
-    private static RestClient buildRestClient(String baseUrl, String proxyHost, int proxyPort) {
+    private static RestClient buildRestClient(String baseUrl, String proxyHost, int proxyPort,
+                                              int connectTimeoutMs, int readTimeoutMs) {
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(3_000);
-        factory.setReadTimeout(5_000);
+        factory.setConnectTimeout(connectTimeoutMs);
+        factory.setReadTimeout(readTimeoutMs);
         if (proxyHost != null && !proxyHost.isBlank()) {
             factory.setProxy(new Proxy(Proxy.Type.HTTP,
                     new InetSocketAddress(proxyHost, proxyPort)));
@@ -159,6 +172,7 @@ public class CryptoHttpProvider implements MarketDataProvider {
     List<KlineBar> fetchKline(String symbol, String intervalCode, Instant from, Instant to,
                               Function<String, String> httpGet) {
         String interval = switch (intervalCode) {
+            case "5M" -> "5m";
             case "1H" -> "1h";
             case "4H" -> "4h";
             case "1D" -> "1d";
@@ -168,6 +182,7 @@ public class CryptoHttpProvider implements MarketDataProvider {
             return List.of();
         }
         Duration step = switch (intervalCode) {
+            case "5M" -> Duration.ofMinutes(5);
             case "1H" -> Duration.ofHours(1);
             case "4H" -> Duration.ofHours(4);
             default -> Duration.ofDays(1);
@@ -181,7 +196,8 @@ public class CryptoHttpProvider implements MarketDataProvider {
             Instant cursor = Instant.ofEpochMilli(from.toEpochMilli()
                     - (from.toEpochMilli() % stepMillis));
             List<KlineBar> all = new ArrayList<>();
-            for (int page = 0; page < 200; page++) {
+            // 1970 至今的 5M 也不足 6000 页；保留上限防止异常游标造成死循环。
+            for (int page = 0; page < 10_000; page++) {
                 List<KlineBar> bars = parseKline(intervalCode, httpGet.apply(
                         baseQuery(symbol, interval, cursor) + "&limit=1000"
                                 + (to == null ? "" : "&endTime=" + to.toEpochMilli())));
@@ -190,7 +206,7 @@ public class CryptoHttpProvider implements MarketDataProvider {
                 }
                 all.addAll(bars);
                 Instant next = bars.get(bars.size() - 1).bucketStart().plus(step);
-                if (bars.size() < 1000 || (to != null && next.isAfter(to))) {
+                if (bars.size() < 1000 || !next.isAfter(cursor) || (to != null && next.isAfter(to))) {
                     break;
                 }
                 cursor = next;
@@ -215,6 +231,11 @@ public class CryptoHttpProvider implements MarketDataProvider {
             return Optional.empty();
         }
         int supportedDepth = snapBinanceDepth(depth);
+        String cacheKey = symbol + ":" + supportedDepth;
+        CachedOrderBook cached = orderBookCache.get(cacheKey);
+        if (cached != null && cached.fresh()) {
+            return Optional.of(cached.book());
+        }
         try {
             String body = restClient.get()
                     .uri("/api/v3/depth?symbol=" + symbol + "USDT&limit=" + supportedDepth)
@@ -225,9 +246,15 @@ public class CryptoHttpProvider implements MarketDataProvider {
                     .uri("/api/v3/ticker/price?symbol=" + symbol + "USDT")
                     .retrieve().body(String.class);
             BigDecimal last = new BigDecimal(MAPPER.readTree(priceBody).path("price").asText("0"));
-            return Optional.of(new OrderBook(last,
-                    levels(root.path("asks")), levels(root.path("bids"))));
+            OrderBook book = new OrderBook(last,
+                    levels(root.path("asks")), levels(root.path("bids")));
+            orderBookCache.put(cacheKey, new CachedOrderBook(book, Instant.now()));
+            return Optional.of(book);
         } catch (Exception e) {
+            // 外呼失败时若有过期缓存，降级返回旧值（盘口短时陈旧优于不可用），仍不阻塞调用方。
+            if (cached != null) {
+                return Optional.of(cached.book());
+            }
             return Optional.empty();
         }
     }

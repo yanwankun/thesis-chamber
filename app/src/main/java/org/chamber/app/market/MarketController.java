@@ -12,6 +12,8 @@ import org.chamber.app.web.BizException;
 import org.slf4j.MDC;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -21,13 +23,16 @@ public class MarketController {
     private final KlineQueryService klineQueryService;
     private final OrderBookQueryService orderBookQueryService;
     private final LiveQuoteQueryService liveQuoteQueryService;
+    private final LivePriceBatchService livePriceBatchService;
 
     public MarketController(KlineQueryService klineQueryService,
                             OrderBookQueryService orderBookQueryService,
-                            LiveQuoteQueryService liveQuoteQueryService) {
+                            LiveQuoteQueryService liveQuoteQueryService,
+                            LivePriceBatchService livePriceBatchService) {
         this.klineQueryService = klineQueryService;
         this.orderBookQueryService = orderBookQueryService;
         this.liveQuoteQueryService = liveQuoteQueryService;
+        this.livePriceBatchService = livePriceBatchService;
     }
 
     @GetMapping("/market/kline")
@@ -46,6 +51,12 @@ public class MarketController {
     @PreAuthorize("hasRole('USER') or hasRole('ADMIN')")
     public ApiResponse<Object> liveQuote(@RequestParam long assetId) {
         return ok(liveQuoteQueryService.query(assetId));
+    }
+    /** 目录/收藏批量实时价：列表先渲染本地价，前端再异步刷新。 */
+    @PostMapping("/market/live-prices")
+    @PreAuthorize("hasRole('USER') or hasRole('ADMIN')")
+    public ApiResponse<Object> livePrices(@RequestBody LivePriceBatchService.BatchRequest request) {
+        return ok(livePriceBatchService.resolve(request));
     }
     @GetMapping("/market/orderbook")
     @PreAuthorize("hasRole('USER') or hasRole('ADMIN')")

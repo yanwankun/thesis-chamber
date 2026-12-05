@@ -28,7 +28,7 @@ class CryptoHttpProviderSearchTest {
             """;
 
     private final CryptoHttpProvider provider = new CryptoHttpProvider(
-            false, "", "", 7890, new StaticMarketDataProvider());
+            false, "", "", 7890, 800, 1200, new StaticMarketDataProvider());
 
     @Test
     void parsesSpotUsdtSymbolsOnlyAndDedupesBaseAsset() {
@@ -70,7 +70,7 @@ class CryptoHttpProviderSearchTest {
 
     @Test
     void guardsTypeAndBlankKeywordBeforeCallingRemote() {
-        var enabled = new CryptoHttpProvider(true, "", "", 7890, new StaticMarketDataProvider());
+        var enabled = new CryptoHttpProvider(true, "", "", 7890, 800, 1200, new StaticMarketDataProvider());
 
         assertThat(enabled.searchInstruments("STOCK", "ETH", 10)).isEmpty();
         assertThat(enabled.searchInstruments("CRYPTO", "   ", 10)).isEmpty();
@@ -98,6 +98,27 @@ class CryptoHttpProviderSearchTest {
         assertThat(param(uris.get(1), "startTime")).isEqualTo(3600_000L * 1000L);
         assertThat(param(uris.get(2), "startTime")).isEqualTo(3600_000L * 2000L);
         assertThat(uris.get(0)).contains("limit=1000");
+    }
+
+    @Test
+    void mapsFiveMinuteIntervalAndAlignsTheInitialCursor() {
+        Instant from = Instant.EPOCH.plusSeconds(420);
+        Instant to = Instant.EPOCH.plusSeconds(900);
+        java.util.List<String> uris = new java.util.ArrayList<>();
+
+        var result = provider.fetchKline("BTC", "5M", from, to, uri -> {
+            uris.add(uri);
+            return "[[0,\"1\",\"2\",\"0.5\",\"1.5\",\"10\",299999,\"20\"],"
+                    + "[300000,\"1.5\",\"2.5\",\"1\",\"2\",\"11\",599999,\"22\"],"
+                    + "[600000,\"2\",\"3\",\"1.5\",\"2.5\",\"12\",899999,\"24\"],"
+                    + "[900000,\"2.5\",\"3.5\",\"2\",\"3\",\"13\",1199999,\"26\"]]";
+        });
+
+        assertThat(result).hasSize(4);
+        assertThat(result).allSatisfy(bar -> assertThat(bar.intervalCode()).isEqualTo("5M"));
+        assertThat(result.get(1).bucketStart()).isEqualTo(Instant.EPOCH.plusSeconds(300));
+        assertThat(uris).hasSize(1);
+        assertThat(uris.get(0)).contains("interval=5m", "startTime=300000", "endTime=900000");
     }
 
     @Test

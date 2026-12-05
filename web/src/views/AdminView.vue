@@ -110,6 +110,7 @@
                         <el-button v-if="item.status === 'FROZEN'" text type="primary" size="small" @click="openAction(item, 'unfreeze')">解冻</el-button>
                         <el-button v-if="item.status === 'ACTIVE' || item.status === 'FROZEN'" text type="danger" size="small" @click="openAction(item, 'disable')">停用</el-button>
                         <el-button v-if="item.status === 'DISABLED'" text type="primary" size="small" @click="openAction(item, 'enable')">解封</el-button>
+                        <el-button v-if="item.lockedUntil" text type="primary" size="small" @click="openAction(item, 'unlock')">解锁</el-button>
                       </div>
                     </td>
                   </tr>
@@ -143,6 +144,7 @@
                 <el-button v-if="item.status === 'FROZEN'" size="small" @click="openAction(item, 'unfreeze')">解冻</el-button>
                 <el-button v-if="item.status === 'ACTIVE' || item.status === 'FROZEN'" size="small" type="danger" plain @click="openAction(item, 'disable')">停用</el-button>
                 <el-button v-if="item.status === 'DISABLED'" size="small" type="primary" @click="openAction(item, 'enable')">解封</el-button>
+                <el-button v-if="item.lockedUntil" size="small" type="primary" @click="openAction(item, 'unlock')">解锁</el-button>
               </div>
             </article>
             <div v-if="!users.length" class="empty-state">当前筛选条件下没有用户</div>
@@ -1081,7 +1083,8 @@ const actionTitles: Record<string, string> = {
   freeze: '冻结用户',
   unfreeze: '解冻用户',
   disable: '停用用户',
-  enable: '解封用户'
+  enable: '解封用户',
+  unlock: '解除登录锁定'
 };
 const actionTitle = computed(() => actionTitles[actionDialog.action] ?? '用户操作');
 const actionImpact = computed(() => {
@@ -1091,7 +1094,8 @@ const actionImpact = computed(() => {
     freeze: '冻结会立即使该用户现有会话失效；未填写到期时间时需人工解冻。',
     unfreeze: '解冻后恢复为正常状态，并按新的会话版本重新登录。',
     disable: '停用后只能显式解封，历史账本数据不会删除。',
-    enable: '解封后用户恢复为正常状态。'
+    enable: '解封后用户恢复为正常状态。',
+    unlock: '解锁只解除登录失败导致的临时锁定，用户状态不受影响。'
   };
   return impacts[actionDialog.action] ?? '';
 });

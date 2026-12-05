@@ -9,6 +9,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
 import org.chamber.app.asset.AssetService;
+import org.chamber.app.market.PriceService;
 import org.chamber.app.asset.CatalogService;
 import org.chamber.app.asset.dto.CatalogOrderRequest;
 import org.chamber.app.asset.dto.AssetCreateRequest;
@@ -35,6 +36,7 @@ class AssetCatalogIntegrationTest {
 
     @Autowired AssetService assetService;
     @Autowired CatalogService catalogService;
+    @Autowired PriceService priceService;
     @Autowired JdbcTemplate jdbc;
 
     @BeforeEach
@@ -152,10 +154,14 @@ class AssetCatalogIntegrationTest {
         assertThat(page1.total()).isEqualTo(page2.total());
         assertThat(page1.counts().total()).isEqualTo(page1.total());
         assertThat(page1.items()).hasSize(1);
-        assertThat(page1.items().get(0).state()).isEqualTo("IN_USE");
-        assertThat(page1.items().get(0).assetId()).isEqualTo(created.id());
-        assertThat(page1.items().get(0).feedStatus()).isEqualTo("ACTIVE");
-        assertThat(page1.items().get(0).quantity()).isEqualTo("0.000000");
+        CatalogResponse.CatalogItem createdItem = catalogService.defaultView(
+                USER_ID, "茅台", "STOCK", "ALL", 1, 200).items().stream()
+                .filter(item -> created.id().equals(item.assetId()))
+                .findFirst()
+                .orElseThrow();
+        assertThat(createdItem.state()).isEqualTo("IN_USE");
+        assertThat(createdItem.feedStatus()).isEqualTo("ACTIVE");
+        assertThat(createdItem.quantity()).isEqualTo("0.000000");
 
         CatalogResponse typeFiltered = catalogService.defaultView(USER_ID, "茅台", "STOCK", "ALL", 1, 20);
         assertThat(typeFiltered.total()).isEqualTo(1);
@@ -173,11 +179,38 @@ class AssetCatalogIntegrationTest {
     }
 
     @Test
-    void catalogCustomOrderAppliesBeforePagination() {
+    void catalogFiltersByCurrentTradingSessionBeforePagination() {
+        CatalogResponse all = catalogService.defaultView(USER_ID, null, null, "ALL", 1, 200);
+        CatalogResponse open = catalogService.defaultView(
+                USER_ID, null, null, "ALL", null, "OPEN", 1, 200);
+        CatalogResponse closed = catalogService.defaultView(
+                USER_ID, null, null, "ALL", null, "CLOSED", 1, 200);
+
+        long openRows = all.items().stream().filter(item -> Boolean.TRUE.equals(item.sessionOpen())).count();
+        long closedRows = all.items().stream().filter(item -> Boolean.FALSE.equals(item.sessionOpen())).count();
+        assertThat(open.total()).isEqualTo(openRows);
+        assertThat(open.items()).allSatisfy(item -> assertThat(item.sessionOpen()).isTrue());
+        assertThat(closed.total()).isEqualTo(closedRows);
+        assertThat(closed.items()).allSatisfy(item -> assertThat(item.sessionOpen()).isFalse());
+        assertThat(open.total() + closed.total()).isEqualTo(all.total());
+        assertThat(all.items()).extracting(CatalogResponse.CatalogItem::sessionOpen)
+                .isSortedAccordingTo(java.util.Comparator.reverseOrder());
+
+        assertThatThrownBy(() -> catalogService.defaultView(
+                USER_ID, null, null, "ALL", null, "INVALID", 1, 20))
+                .isInstanceOfSatisfying(BizException.class,
+                        e -> assertThat(e.bizCode()).isEqualTo(BizCode.PARAM_INVALID));
+    }
+
+    @Test
+    void catalogCustomOrderAppliesWithinSessionGroupBeforePagination() {
         CatalogResponse full = catalogService.defaultView(USER_ID, null, null, "ALL", 1, 200);
         assertThat(full.items()).isNotEmpty();
 
-        CatalogResponse.CatalogItem moved = full.items().get(full.items().size() - 1);
+        CatalogResponse.CatalogItem moved = full.items().stream()
+                .filter(item -> Boolean.TRUE.equals(item.sessionOpen()))
+                .reduce((first, second) -> second)
+                .orElseThrow(() -> new AssertionError("测试数据至少需要一个交易中的标的"));
         List<String> savedOrder = catalogService.saveOrder(USER_ID, new CatalogOrderRequest(List.of(
                 new CatalogOrderRequest.Member(moved.marketCode(), moved.symbol()))));
         assertThat(savedOrder).containsExactly(moved.marketCode() + "/" + moved.symbol());
@@ -226,6 +259,35 @@ class AssetCatalogIntegrationTest {
     }
 
     @Test
+    void closedMarketLivePriceUsesClosedHourlyBeyondReuseWindow() {
+        String marketCode = "SSE";
+        String symbol = "600199.SH";
+        jdbc.update("DELETE FROM mkt_kline WHERE market_code = ? AND symbol = ?", marketCode, symbol);
+        jdbc.update("DELETE FROM mkt_price_snapshot WHERE market_code = ? AND symbol = ?", marketCode, symbol);
+        LocalDateTime staleHour = LocalDateTime.now().minusDays(3).truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+        jdbc.update(
+                "INSERT INTO mkt_kline (market_code, asset_type, symbol, interval_code, bucket_start, "
+                        + "open, high, low, close, currency, source, closed) "
+                        + "VALUES (?, 'STOCK', ?, '1H', ?, 10, 10, 10, 10.5, 'CNY', 'TEST', 1)",
+                marketCode, symbol, staleHour);
+
+        try {
+            assertThatThrownBy(() -> priceService.resolve(marketCode, "STOCK", symbol, "CNY",
+                    LocalDateTime.now(), false))
+                    .isInstanceOfSatisfying(BizException.class,
+                            e -> assertThat(e.bizCode()).isEqualTo(BizCode.MARKET_DATA_INCOMPLETE));
+
+            var resolved = priceService.resolveLive(marketCode, "STOCK", symbol, "CNY",
+                    LocalDateTime.now(), false);
+            assertThat(resolved.price()).isEqualByComparingTo("10.5");
+            assertThat(resolved.stale()).isTrue();
+        } finally {
+            jdbc.update("DELETE FROM mkt_kline WHERE market_code = ? AND symbol = ?", marketCode, symbol);
+            jdbc.update("DELETE FROM mkt_price_snapshot WHERE market_code = ? AND symbol = ?", marketCode, symbol);
+        }
+    }
+
+    @Test
     void dictionaryViewContainsRawAndResolvedSessionWithoutTenantData() {
         DictionaryViewResponse view = catalogService.dictionaryView();
         assertThat(view.types()).extracting(t -> t.code()).contains("STOCK", "GOLD", "CRYPTO");
@@ -236,4 +298,3 @@ class AssetCatalogIntegrationTest {
         assertThat(stockMarket.sessionSource()).isEqualTo("MARKET");
     }
 }
-

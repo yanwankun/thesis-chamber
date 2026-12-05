@@ -26,6 +26,7 @@ export class ApiError extends Error {
 }
 
 const TOKEN_KEY = 'chamber.auth.token';
+const PRIVACY_TOKEN_KEY = 'chamber.auth.privacyToken';
 const USER_KEY = 'chamber.auth.user';
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '/api/v1';
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -42,6 +43,20 @@ export function setStoredSession(token: string, user: unknown): void {
 export function clearStoredSession(): void {
   window.localStorage.removeItem(TOKEN_KEY);
   window.localStorage.removeItem(USER_KEY);
+  window.localStorage.removeItem(PRIVACY_TOKEN_KEY);
+}
+
+/** 私密模式 token 存取。 */
+export function getStoredPrivacyToken(): string | null {
+  return window.localStorage.getItem(PRIVACY_TOKEN_KEY);
+}
+
+export function setStoredPrivacyToken(token: string): void {
+  window.localStorage.setItem(PRIVACY_TOKEN_KEY, token);
+}
+
+export function clearStoredPrivacyToken(): void {
+  window.localStorage.removeItem(PRIVACY_TOKEN_KEY);
 }
 
 export function getStoredUser<T>(): T | null {
@@ -99,6 +114,8 @@ export async function apiRequest<T>(
     ...options.headers
   };
   if (token) headers.Authorization = 'Bearer ' + token;
+  const privacyToken = getStoredPrivacyToken();
+  if (privacyToken) headers['X-Privacy-Token'] = privacyToken;
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
 
   let response: Response;

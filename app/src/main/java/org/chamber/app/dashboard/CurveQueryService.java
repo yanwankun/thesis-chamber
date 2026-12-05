@@ -14,6 +14,7 @@ import org.chamber.app.market.MktKline;
 import org.chamber.app.market.MktKlineMapper;
 import org.chamber.app.market.TradingSessionRegistry;
 import org.chamber.app.fx.FxRateService;
+import org.chamber.portfolio.shared.context.TenantContext;
 import org.chamber.app.valuation.ValHoldingSnapshot;
 import org.chamber.app.valuation.ValHoldingSnapshotMapper;
 import org.chamber.app.valuation.ValValuationSnapshot;
@@ -78,6 +79,10 @@ public class CurveQueryService {
         if ("CASH".equals(curveType)) {
             AstCashAccount account = accountMapper.selectById(cashAccountId);
             if (account == null) throw new BizException(BizCode.NOT_FOUND, "现金账户不存在");
+            // 普通模式下隐藏账户不可查曲线（避免暴露存在性）。
+            if (Boolean.TRUE.equals(account.getHidden()) && !TenantContext.privacyMode()) {
+                throw new BizException(BizCode.NOT_FOUND, "现金账户不存在");
+            }
             response.put("currency", account.getCurrency()); response.put("points", cashPoints(account, start, end, bucket));
             return response;
         }
@@ -96,7 +101,12 @@ public class CurveQueryService {
             List<ValHoldingSnapshot> holdings = holdingSnapshot(start, end);
             LinkedHashSet<String> currencies = new LinkedHashSet<>();
             holdings.forEach(row -> currencies.add(row.getPriceCurrency()));
-            List<AstCashAccount> accounts = accountMapper.selectList(null);
+            List<AstCashAccount> accounts = new ArrayList<>();
+            for (AstCashAccount row : accountMapper.selectList(null)) {
+                if (!Boolean.TRUE.equals(row.getHidden()) || TenantContext.privacyMode()) {
+                    accounts.add(row);
+                }
+            }
             accounts.forEach(account -> currencies.add(account.getCurrency()));
             if (currencies.isEmpty()) currencies.add("CNY");
             for (String currency : currencies) {
@@ -272,7 +282,12 @@ public class CurveQueryService {
         } catch (BizException missing) {
             return;
         }
-        appendLivePoint(points, bucket, now, asset.getQuantity().multiply(price), asset.getCurrency(), null);
+        BigDecimal fx = currentFx(asset.getCurrency(), now, latestFxCny());
+        if (fx == null) return;
+        // 历史点的 marketValue = 数量 × 价格 × 汇率（折 CNY）；实时点须同口径，
+        // 否则 USDT 等外币标的会因漏乘汇率而与历史点产生数倍断崖式落差。
+        appendLivePoint(points, bucket, now,
+                asset.getQuantity().multiply(price).multiply(fx), asset.getCurrency(), null);
     }
 
     private void appendLiveCurrencyPoint(List<Map<String, Object>> points, String currency,

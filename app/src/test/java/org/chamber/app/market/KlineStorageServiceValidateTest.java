@@ -46,6 +46,28 @@ class KlineStorageServiceValidateTest {
     }
 
     @Test
+    void acceptsAlignedFiveMinuteBucketAndRejectsMisalignedBucket() {
+        assertThatCode(() -> KlineStorageService.validate(bar("5M", BASE.withHour(9).withMinute(35))))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> KlineStorageService.validate(bar("5M", BASE.withHour(9).withMinute(37))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("5M");
+    }
+
+    @Test
+    void rejectsNegativeOhlc() {
+        MktKline negative = bar("1D", BASE);
+        negative.setOpen(new BigDecimal("-10.03"));
+        negative.setHigh(new BigDecimal("-9.98"));
+        negative.setLow(new BigDecimal("-10.38"));
+        negative.setClose(new BigDecimal("-10.33"));
+
+        assertThatThrownBy(() -> KlineStorageService.validate(negative))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("不能为负");
+    }
+
+    @Test
     void rejectsNonWholeHourBucket() {
         assertThatThrownBy(() -> KlineStorageService.validate(bar("1H", BASE.withMinute(30))))
                 .isInstanceOf(IllegalArgumentException.class);

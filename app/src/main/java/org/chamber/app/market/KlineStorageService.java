@@ -26,7 +26,7 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class KlineStorageService {
     private static final Logger log = LoggerFactory.getLogger(KlineStorageService.class);
-    public static final Set<String> STORED_INTERVALS = Set.of("1H", "4H", "1D");
+    public static final Set<String> STORED_INTERVALS = Set.of("5M", "1H", "4H", "1D");
 
     private final MktKlineMapper mapper;
     private final ProviderHealthService healthService;
@@ -281,18 +281,30 @@ public class KlineStorageService {
 
     public static void validate(MktKline row) {
         if (!STORED_INTERVALS.contains(row.getIntervalCode())) {
-            throw new IllegalArgumentException("K线 interval 只支持 1H|4H|1D");
+            throw new IllegalArgumentException("K线 interval 只支持 5M|1H|4H|1D");
         }
         if (row.getBucketStart().isAfter(LocalDateTime.now())) {
             throw new IllegalArgumentException("K线桶不可晚于当前时间");
+        }
+        if (row.getOpen().signum() < 0
+                || row.getHigh().signum() < 0
+                || row.getLow().signum() < 0
+                || row.getClose().signum() < 0) {
+            throw new IllegalArgumentException("K线 OHLC 不能为负");
         }
         if (row.getHigh().compareTo(max(row.getOpen(), row.getClose())) < 0
                 || row.getLow().compareTo(min(row.getOpen(), row.getClose())) > 0) {
             throw new IllegalArgumentException("K线 OHLC 不合法");
         }
-        if (row.getBucketStart().getMinute() != 0 || row.getBucketStart().getSecond() != 0
-                || row.getBucketStart().getNano() != 0) {
-            throw new IllegalArgumentException("K线桶边界必须整点");
+        if (row.getBucketStart().getSecond() != 0 || row.getBucketStart().getNano() != 0) {
+            throw new IllegalArgumentException("K线桶边界必须整秒且不含纳秒");
+        }
+        if ("5M".equals(row.getIntervalCode())) {
+            if (row.getBucketStart().getMinute() % 5 != 0) {
+                throw new IllegalArgumentException("5M 桶必须从 5 分钟边界起算");
+            }
+        } else if (row.getBucketStart().getMinute() != 0) {
+            throw new IllegalArgumentException("1H/4H/1D K线桶边界必须整点");
         }
         if ("4H".equals(row.getIntervalCode()) && row.getBucketStart().getHour() % 4 != 0) {
             throw new IllegalArgumentException("4H 桶必须从 00/04/08/12/16/20 起算");

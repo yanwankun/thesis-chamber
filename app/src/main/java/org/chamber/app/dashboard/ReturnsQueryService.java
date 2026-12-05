@@ -11,6 +11,8 @@ import java.time.LocalDateTime;
 import java.util.*;
 import org.chamber.app.asset.AstAsset;
 import org.chamber.app.asset.AstAssetMapper;
+import org.chamber.app.asset.AstCashAccount;
+import org.chamber.app.asset.AstCashAccountMapper;
 import org.chamber.app.ledger.AstCashFlow;
 import org.chamber.app.ledger.AstCashFlowMapper;
 import org.chamber.app.ledger.AstTrade;
@@ -34,17 +36,20 @@ public class ReturnsQueryService {
     private final AstAssetMapper assetMapper;
     private final AstTradeMapper tradeMapper;
     private final AstCashFlowMapper cashFlowMapper;
+    private final AstCashAccountMapper accountMapper;
     private final FinancialDayService financialDayService;
     private final ObjectMapper objectMapper;
 
     public ReturnsQueryService(ValValuationSnapshotMapper valuationMapper,
                                ValHoldingSnapshotMapper holdingMapper,
                                AstAssetMapper assetMapper, AstTradeMapper tradeMapper,
-                               AstCashFlowMapper cashFlowMapper, FinancialDayService financialDayService,
+                               AstCashFlowMapper cashFlowMapper, AstCashAccountMapper accountMapper,
+                               FinancialDayService financialDayService,
                                ObjectMapper objectMapper) {
         this.valuationMapper = valuationMapper; this.holdingMapper = holdingMapper;
         this.assetMapper = assetMapper; this.tradeMapper = tradeMapper;
-        this.cashFlowMapper = cashFlowMapper; this.financialDayService = financialDayService;
+        this.cashFlowMapper = cashFlowMapper; this.accountMapper = accountMapper;
+        this.financialDayService = financialDayService;
         this.objectMapper = objectMapper;
     }
 
@@ -260,9 +265,17 @@ public class ReturnsQueryService {
                 var summary = trade.get(row.getAssetId());
                 BigDecimal buy = summary == null ? BigDecimal.ZERO : (BigDecimal) summary.get("buyCash");
                 BigDecimal sell = summary == null ? BigDecimal.ZERO : (BigDecimal) summary.get("sellCash");
-                BigDecimal pnl = endMv.subtract(beginMv).subtract(buy).add(sell);
-                bucketPnl = bucketPnl.add(pnl);
                 AstAsset asset = assetMapper.selectById(row.getAssetId());
+                BigDecimal baselineContribution = BigDecimal.ZERO;
+                if (before == null && asset != null && asset.getBaselineAt() != null
+                        && !asset.getBaselineAt().isBefore(date.atStartOfDay())
+                        && asset.getBaselineAt().isBefore(date.plusDays(1).atStartOfDay())) {
+                    baselineContribution = orZero(asset.getBaselineQty())
+                            .multiply(orZero(asset.getBaselineAvgCost()))
+                            .multiply(orZero(row.getFxRate()));
+                }
+                BigDecimal pnl = endMv.subtract(beginMv).subtract(buy).add(sell).subtract(baselineContribution);
+                bucketPnl = bucketPnl.add(pnl);
                 contributors.add(Map.entry(asset == null ? row.getSymbol() : asset.getSymbol(), pnl));
             }
             contributors.sort((left, right) -> right.getValue().abs().compareTo(left.getValue().abs()));
@@ -502,6 +515,12 @@ public class ReturnsQueryService {
                 .isNull("voided_at").isNull("reverse_of"))) {
             result = result.add(("DEPOSIT".equals(row.getType()) ? BigDecimal.ONE : BigDecimal.ONE.negate())
                     .multiply(row.getAmount()).multiply(row.getFxRate()));
+        }
+        // 开户注资属于外部资金；汇率在小时明细里用 1 只会低估外币账户，
+        // 因此这里先用账户原币乘 1，后续估值快照生成后由 net_cash_flow 提供精确 CNY。
+        for (AstCashAccount account : accountMapper.selectList(new QueryWrapper<AstCashAccount>()
+                .gt("opened_at", left).le("opened_at", right))) {
+            result = result.add(orZero(account.getOpeningBalance()));
         }
         return result;
     }

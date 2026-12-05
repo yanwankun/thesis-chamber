@@ -77,6 +77,22 @@ class MarketProviderTest {
     }
 
     @Test
+    void localOnlySearchSkipsProviderExpansion() {
+        long userId = 991_004L;
+        jdbc.update("DELETE FROM mkt_instrument WHERE symbol = 'ETH'");
+        jdbc.update("DELETE FROM ast_asset WHERE user_id = ?", userId);
+        TenantContext.set(userId);
+        try {
+            var result = searchService.search(userId, "ETH", "CRYPTO", 20, true);
+            assertThat(result.candidates()).isEmpty();
+            assertThat(result.degraded()).isFalse();
+        } finally {
+            TenantContext.clear();
+            jdbc.update("DELETE FROM ast_asset WHERE user_id = ?", userId);
+        }
+    }
+
+    @Test
     void searchMarksExistingOwnedAssets() {
         long userId = 991_003L;
         String symbol = "601127.SH";

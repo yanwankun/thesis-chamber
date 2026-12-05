@@ -2,6 +2,7 @@ package org.chamber.app.market;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
@@ -16,6 +17,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 import org.chamber.app.asset.AstAssetMapper;
 import org.chamber.app.fx.FxRateSyncService;
+import org.chamber.app.system.SysSystemConfig;
 import org.chamber.app.system.SysSystemConfigMapper;
 import org.chamber.app.valuation.HourlyValuationWorker;
 import org.junit.jupiter.api.BeforeEach;
@@ -48,7 +50,7 @@ class KlineBackfillWorkerTest {
     }
 
     @Test
-    void initialBackfillRequestsOneYearAndDropsOlderBars() {
+    void initialBackfillRequestsFullHistoryFromEpoch() {
         MktMarket market = new MktMarket();
         market.setMarketCode("SSE");
         market.setState("ACTIVE");
@@ -67,12 +69,17 @@ class KlineBackfillWorkerTest {
                         bar("1D", recent)));
         when(provider.fetchKline(eq("SSE"), eq("601127.SH"), eq("1H"), any(), any()))
                 .thenReturn(List.of());
+        when(provider.fetchKline(eq("SSE"), eq("601127.SH"), eq("5M"), any(), any()))
+                .thenReturn(List.of());
         when(provider.fetchKline(eq("SSE"), eq("601127.SH"), eq("4H"), any(), any()))
                 .thenReturn(List.of());
         when(storage.deriveSessionFourHourIntervals(eq("SSE"), eq("STOCK"), eq("601127.SH"), eq("CNY"),
                 any(LocalDateTime.class), any(LocalDateTime.class), anyString())).thenReturn(0);
+        when(storage.writeBatch(eq("SSE"), eq("STOCK"), eq("601127.SH"), eq("CNY"),
+                anyList(), anyString()))
+                .thenAnswer(invocation -> ((List<?>) invocation.getArgument(4)).size());
 
-        boolean result = worker.backfillRecentHistory(
+        boolean result = worker.backfillFullHistory(
                 new AssetKlineBackfillRequested(1L, "SSE", "STOCK", "601127.SH", "CNY"),
                 "test");
 
@@ -80,17 +87,38 @@ class KlineBackfillWorkerTest {
         @SuppressWarnings("unchecked")
         ArgumentCaptor<java.util.List<MarketDataProvider.KlineBar>> barsCaptor =
                 ArgumentCaptor.forClass(java.util.List.class);
-        verify(storage, times(3)).writeBatch(eq("SSE"), eq("STOCK"), eq("601127.SH"), eq("CNY"),
+        verify(storage, times(4)).writeBatch(eq("SSE"), eq("STOCK"), eq("601127.SH"), eq("CNY"),
                 barsCaptor.capture(), anyString());
         assertThat(barsCaptor.getAllValues().get(0))
                 .extracting(MarketDataProvider.KlineBar::bucketStart)
-                .containsExactly(recent);
+                .containsExactly(olderThanOneYear, recent);
 
         ArgumentCaptor<Instant> fromCaptor = ArgumentCaptor.forClass(Instant.class);
         ArgumentCaptor<Instant> toCaptor = ArgumentCaptor.forClass(Instant.class);
         verify(provider).fetchKline(eq("SSE"), eq("601127.SH"), eq("1D"),
                 fromCaptor.capture(), toCaptor.capture());
-        assertThat(Duration.between(fromCaptor.getValue(), toCaptor.getValue()).toDays()).isEqualTo(365);
+        assertThat(fromCaptor.getValue()).isEqualTo(Instant.EPOCH);
+        assertThat(toCaptor.getValue()).isAfter(fromCaptor.getValue());
+    }
+
+    @Test
+    void emptyDailyKlineResponseDoesNotMarkFullHistoryComplete() {
+        MktMarket market = new MktMarket();
+        market.setMarketCode("SSE");
+        market.setState("ACTIVE");
+        market.setEnabled(1);
+        market.setProvider("CnStockHttpProvider");
+        when(marketMapper.selectById("SSE")).thenReturn(market);
+        when(router.route("CnStockHttpProvider")).thenReturn(provider);
+        when(provider.capabilities()).thenReturn(
+                MarketDataProvider.capabilitiesOf(true, false, true, false));
+        when(provider.fetchKline(eq("SSE"), eq("600104.SH"), eq("1D"), any(), any()))
+                .thenReturn(List.of());
+
+        worker.onAssetKlineBackfillRequested(
+                new AssetKlineBackfillRequested(5L, "SSE", "STOCK", "600104.SH", "CNY"));
+
+        verify(configMapper, never()).insert(any(SysSystemConfig.class));
     }
 
 

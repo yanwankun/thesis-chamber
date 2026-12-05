@@ -5,7 +5,10 @@
         <h1>现金</h1>
         <p>同币种账户分行显示；余额曲线支持全部现金账户/币种切换，点选曲线点可查看变动原因。</p>
       </div>
-      <div class="flex">
+      <div class="flex privacy-header">
+        <el-tag :type="privacyMode ? 'success' : 'info'" size="small">
+          {{ privacyMode ? '🔒 账户私密模式' : '账户模式' }}
+        </el-tag>
         <el-button type="primary" @click="openCreateAccount">新建账户</el-button>
         <el-button @click="load">刷新</el-button>
       </div>
@@ -29,10 +32,15 @@
                 <td class="num">{{ formatMoney(item.balance, item.currency) }}</td>
                 <td class="num">{{ formatMoney(item.balanceCny) }}</td>
                 <td class="num">{{ formatMoney(item.openingBalance, item.currency) }}</td>
-                <td><span class="tag" :class="String(item.status).toLowerCase()">{{ item.status }}</span></td>
+                <td>
+                  <span class="tag" :class="String(item.status).toLowerCase()">{{ item.status }}</span>
+                  <span v-if="item.locked" class="tag locked-tag">🔒 锁定</span>
+                  <span v-if="item.hidden" class="tag hidden-tag">已隐藏</span>
+                </td>
                 <td>{{ item.fxRateToCny ? formatNumber(item.fxRateToCny, 6) : '—' }}</td>
                 <td>
                   <el-button text size="small" @click="openEditAccount(item)">改名 / 校准</el-button>
+                  <el-button v-if="item.locked" text size="small" type="warning" @click="openUnlockTransfer(item)">解锁转出</el-button>
                 </td>
               </tr>
             </template>
@@ -241,14 +249,46 @@
       </template>
     </el-dialog>
   </div>
+
+    <el-dialog v-model="unlockDialog.visible" title="解锁转出" width="420px">
+      <el-alert v-if="unlockDialog.error" type="error" show-icon :closable="false" :title="unlockDialog.error" class="mb" />
+      <el-form label-width="90px">
+        <el-form-item label="来源账户">
+          <span>{{ unlockDialog.fromName }} · {{ unlockDialog.fromCurrency }} {{ unlockDialog.fromBalance }}</span>
+        </el-form-item>
+        <el-form-item label="目标账户">
+          <el-select v-model="unlockDialog.toAccountId" placeholder="选择同币种账户" style="width: 100%">
+            <el-option
+              v-for="option in unlockTargetOptions"
+              :key="String(option.id)"
+              :value="Number(option.id)"
+              :label="option.accountName + ' · ' + formatMoney(option.balance, option.currency)"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="金额">
+          <el-input-number v-model="unlockDialog.amount" :min="0.01"
+                           :max="unlockDialog.fromBalance" :precision="2" style="width: 100%" />
+        </el-form-item>
+        <el-form-item label="备注">
+          <el-input v-model="unlockDialog.remark" placeholder="选填" maxlength="100" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="unlockDialog.visible = false">取消</el-button>
+        <el-button type="warning" :loading="unlockDialog.saving" @click="submitUnlockTransfer">确认解锁转出</el-button>
+      </template>
+    </el-dialog>
+
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import LineChart from '../components/LineChart.vue';
 import LedgerDateTimePicker from '../components/LedgerDateTimePicker.vue';
 import { cashApi, dashboardApi, ledgerApi } from '../api/endpoints';
+import { privacyStore } from '../stores/privacy';
 import { errorMessage as getErrorMessage, formatDateTime, formatMoney, formatNumber, localDate, localDateDaysAgo, localDateTimeInput, toArray, toRecord } from '../utils/format';
 import { notifyLedgerRefreshed, onLedgerRefreshed } from '../utils/events';
 
@@ -265,8 +305,8 @@ const recentEntriesResult = ref<Record<string, any>>({});
 const selectedAccountId = ref<number | null>(null);
 const selectedCurrency = ref('CNY');
 const selectedRateCurrency = ref('');
-const curveRange = ref('30D');
-const curveGranularity = ref('DAY');
+const curveRange = ref('7D');
+const curveGranularity = ref('1H');
 const selectedCurvePoint = ref<Record<string, any> | null>(null);
 const pointReason = reactive({
   loading: false,
@@ -435,6 +475,7 @@ async function load(): Promise<void> {
   loading.value = true;
   errorMessage.value = '';
   try {
+    await privacyStore.refresh();
     const [accountResult, currencyResult] = await Promise.all([
       cashApi.list(),
       cashApi.currencies()
@@ -730,10 +771,83 @@ onMounted(() => {
 onBeforeUnmount(() => {
   unsubscribeLedgerRefresh?.();
 });
+
+// ---- 锁定 / 隐藏 / 解锁转出 ----
+const unlockDialog = reactive<{
+  visible: boolean;
+  fromId: number | null;
+  fromName: string;
+  fromCurrency: string;
+  fromBalance: number;
+  toAccountId: number | null;
+  amount: number;
+  remark: string;
+  saving: boolean;
+  error: string;
+}>({
+  visible: false, fromId: null, fromName: '', fromCurrency: 'CNY', fromBalance: 0,
+  toAccountId: null, amount: 0, remark: '', saving: false, error: ''
+});
+let unlockIdempotencyKey = '';
+
+const { privacyMode } = privacyStore;
+
+function openUnlockTransfer(item: Record<string, any>): void {
+  unlockDialog.visible = true;
+  unlockDialog.fromId = Number(item.id);
+  unlockDialog.fromName = String(item.accountName ?? '');
+  unlockDialog.fromCurrency = String(item.currency ?? 'CNY');
+  unlockDialog.fromBalance = Number(item.balance ?? 0);
+  unlockDialog.toAccountId = null;
+  unlockDialog.amount = 0;
+  unlockDialog.remark = '';
+  unlockDialog.error = '';
+  unlockIdempotencyKey = crypto.randomUUID();
+}
+
+const unlockTargetOptions = computed(() =>
+  accounts.value.filter(item =>
+    String(item.currency) === unlockDialog.fromCurrency
+    && Number(item.id) !== unlockDialog.fromId
+  )
+);
+
+async function submitUnlockTransfer(): Promise<void> {
+  if (!unlockDialog.fromId || !unlockDialog.toAccountId) {
+    unlockDialog.error = '请选择目标账户';
+    return;
+  }
+  if (!(unlockDialog.amount > 0) || unlockDialog.amount > unlockDialog.fromBalance) {
+    unlockDialog.error = '金额必须大于 0 且不超过来源账户余额';
+    return;
+  }
+  unlockDialog.saving = true;
+  unlockDialog.error = '';
+  try {
+    await cashApi.unlockTransfer(unlockDialog.fromId, {
+      toAccountId: unlockDialog.toAccountId,
+      amount: unlockDialog.amount,
+      remark: unlockDialog.remark
+    }, unlockIdempotencyKey);
+    ElMessage.success('解锁转出成功');
+    unlockDialog.visible = false;
+    unlockIdempotencyKey = '';
+    notifyLedgerRefreshed();
+    await load();
+  } catch (error) {
+    unlockDialog.error = getErrorMessage(error, '解锁转出失败');
+  } finally {
+    unlockDialog.saving = false;
+  }
+}
+
 </script>
 
 <style scoped>
 tr.selected td { background: #edf2f7; }
+.locked-tag { background: #fef3c7; color: #92400e; }
+.hidden-tag { background: #e5e7eb; color: #4b5563; }
+.privacy-header { gap: 8px; }
 .curve-account-select { width: 280px; }
 .reason-panel {
   margin-top: 14px;

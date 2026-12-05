@@ -13,7 +13,7 @@
           <div class="metric-label">当前价值（按币种）</div>
           <div class="currency-total">
             <span>折 CNY</span>
-            <strong class="num">{{ summary.totalValueCny == null ? '—' : formatMoney(summary.totalValueCny, 'CNY') }}</strong>
+            <strong class="num">{{ summary.totalValueCny == null ? '—' : formatNumber(summary.totalValueCny) }}</strong>
           </div>
         </div>
         <div class="table-scroll" v-if="valuesByCurrency.length">
@@ -30,6 +30,10 @@
           </table>
         </div>
         <div v-else class="metric-value num">—</div>
+        <div v-if="lockedTotalCny" class="locked-strip">
+          <span class="small muted">🔒 其中锁定：</span>
+          <strong class="num">{{ formatMoney(lockedTotalCny, 'CNY') }}</strong>
+        </div>
       </section>
       <MetricCard class="metric-card" :label="pnlBucket.provisional === true ? '当日盈亏（进行中）' : '当日盈亏（CNY）'" :value="dayPnl" :formatter="value => formatMoney(value)" />
       <MetricCard class="metric-card" label="持仓盈亏（CNY）" :value="summary.holdingPnl" :formatter="value => formatMoney(value)" />
@@ -384,7 +388,7 @@ import {
 import { getChineseCalendarMeta, type ChineseCalendarBadge } from '../utils/chineseHolidays';
 import { onLedgerRefreshed } from '../utils/events';
 
-const range = ref('30D');
+const range = ref('7D');
 const granularity = ref('1H');
 const chartAssetId = ref(0);
 const chartCurrency = ref('ALL');
@@ -460,6 +464,7 @@ const entryDialog = reactive<{ visible: boolean; source: string; id?: number | n
 });
 
 const valuesByCurrency = computed(() => toArray<Record<string, any>>(summary.value.valuesByCurrency));
+const lockedTotalCny = computed(() => summary.value.lockedCashCny);
 const assets = computed(() => toArray<Record<string, any>>(assetsResult.value.items));
 const curveCurrencies = computed(() => valuesByCurrency.value.map(item => String(item.currency)).filter(Boolean));
 
@@ -904,6 +909,17 @@ onBeforeUnmount(() => {
   min-height: 154px;
 }
 .overview-metrics .currency-card {
+  --locked-strip-height: 28px;
+}
+.locked-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 0 0;
+  border-top: 1px dashed var(--rule);
+  margin-top: 8px;
+}
+.currency-card {
   padding: 14px 15px;
 }
 .currency-head {

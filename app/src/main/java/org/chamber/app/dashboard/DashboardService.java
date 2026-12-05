@@ -11,6 +11,7 @@ import org.chamber.app.asset.*;
 import org.chamber.app.ledger.*;
 import org.chamber.app.market.*;
 import org.chamber.app.valuation.*;
+import org.chamber.portfolio.shared.context.TenantContext;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -40,7 +41,25 @@ public class DashboardService {
     public Map<String, Object> summary() {
         LocalDateTime now = LocalDateTime.now();
         List<AstAsset> assets = assetMapper.selectList(new QueryWrapper<AstAsset>().eq("status", "ACTIVE").orderByAsc("id"));
-        List<AstCashAccount> accounts = accountMapper.selectList(new QueryWrapper<AstCashAccount>().orderByAsc("currency").orderByAsc("id"));
+        List<AstCashAccount> allAccounts = accountMapper.selectList(new QueryWrapper<AstCashAccount>()
+                .orderByAsc("currency").orderByAsc("id"));
+        // 普通模式下完全排除 hidden 账户；锁定账户参与总额但单独汇总展示。
+        boolean privacyMode = TenantContext.privacyMode();
+        List<AstCashAccount> accounts = new ArrayList<>();
+        BigDecimal lockedCny = BigDecimal.ZERO;
+        List<Map<String, Object>> lockedAccounts = new ArrayList<>();
+        for (AstCashAccount row : allAccounts) {
+            if (Boolean.TRUE.equals(row.getHidden()) && !privacyMode) continue;
+            accounts.add(row);
+            if (Boolean.TRUE.equals(row.getLocked())) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("id", row.getId());
+                item.put("accountName", row.getAccountName());
+                item.put("currency", row.getCurrency());
+                item.put("balance", money(row.getBalance(), 2));
+                lockedAccounts.add(item);
+            }
+        }
         ValValuationSnapshot latest = valuationMapper.selectOne(new QueryWrapper<ValValuationSnapshot>()
                 .eq("is_current", 1).orderByDesc("captured_at").orderByDesc("id").last("LIMIT 1"));
         List<ValHoldingSnapshot> holdings = latest == null ? List.of() : holdingMapper.selectList(
@@ -48,6 +67,14 @@ public class DashboardService {
         LocalDateTime asOf = latest == null ? now : latest.getCapturedAt();
         Map<String, BigDecimal> fxCny = parseFxCny(latest == null ? null : latest.getFxRatesCny());
         LocalDate businessDate = latest == null ? now.toLocalDate() : latest.getBusinessDate();
+
+        // 锁定账户折 CNY 汇总（放在 fxCny 解析之后）。
+        for (AstCashAccount row : accounts) {
+            if (!Boolean.TRUE.equals(row.getLocked())) continue;
+            java.math.BigDecimal rate = "CNY".equalsIgnoreCase(row.getCurrency())
+                    ? java.math.BigDecimal.ONE : fxCny.get(row.getCurrency().toUpperCase());
+            if (rate != null) lockedCny = lockedCny.add(orZero(row.getBalance()).multiply(rate));
+        }
 
         Map<String, BigDecimal> cash = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         Map<String, BigDecimal> mv = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
@@ -102,7 +129,7 @@ values.forEach(row -> row.remove("sortValueCny"));
             totalValueCny = totalValueCny.add(entry.getValue().multiply(rate));
         }
         String totalCny = totalComplete ? money(totalValueCny, 2) : null;
-        BigDecimal netCashFlowToday = netCashFlow(businessDate, asOf);
+        BigDecimal netCashFlowToday = netCashFlow(businessDate.atStartOfDay(), asOf, accounts, fxCny);
         // 看板当日盈亏必须与收益归因 / 当日盈亏拆解同源：上一 EOD 以来的累计值，
         // 不能直接用最新快照的单区间切片（那只是相邻两个估值时点之间的盈亏）。
         DayPnl dayPnl = cumulativeDayPnl(latest, asOf, businessDate);
@@ -110,7 +137,7 @@ values.forEach(row -> row.remove("sortValueCny"));
         BigDecimal dailyPnlRate = null;
         if (dailyPnl != null && totalComplete) {
             BigDecimal beginAsset = totalValueCny.subtract(dailyPnl)
-                    .subtract(netCashFlow(dayPnl.boundaryAt() == null ? businessDate.atStartOfDay() : dayPnl.boundaryAt(), asOf));
+                    .subtract(netCashFlow(dayPnl.boundaryAt() == null ? businessDate.atStartOfDay() : dayPnl.boundaryAt(), asOf, accounts, fxCny));
             if (beginAsset.signum() != 0) {
                 dailyPnlRate = dailyPnl.divide(beginAsset, MathContext.DECIMAL64)
                         .setScale(6, RoundingMode.HALF_UP);
@@ -121,6 +148,8 @@ values.forEach(row -> row.remove("sortValueCny"));
         data.put("asOf", asOf); data.put("businessDate", businessDate); data.put("ledgerVersion", ledgerVersion());
         data.put("valuesByCurrency", values); data.put("netCashFlowToday", money(netCashFlowToday, 2));
         data.put("totalValueCny", totalCny);
+        data.put("lockedCashCny", money(lockedCny, 2));
+        data.put("lockedAccounts", lockedAccounts);
         data.put("dailyPnl", dailyPnl == null ? null : money(dailyPnl, 2));
         data.put("dailyPnlRate", dailyPnlRate == null ? null : money(dailyPnlRate, 6));
         data.put("holdingPnl", money(holdingPnl, 2)); data.put("holdingPnlRate", holdingPnlRate(holdingPnl, holdings));
@@ -166,17 +195,22 @@ values.forEach(row -> row.remove("sortValueCny"));
         return status;
     }
 
-    private BigDecimal netCashFlow(LocalDate businessDate, LocalDateTime asOf) {
-        return netCashFlow(businessDate.atStartOfDay(), asOf);
-    }
-
-    private BigDecimal netCashFlow(LocalDateTime from, LocalDateTime to) {
+    private BigDecimal netCashFlow(LocalDateTime from, LocalDateTime to,
+                                  List<AstCashAccount> accounts, Map<String, BigDecimal> fxCny) {
         BigDecimal result = BigDecimal.ZERO;
         for (AstCashFlow flow : cashFlowMapper.selectList(new QueryWrapper<AstCashFlow>()
                 .ge("occurred_at", from).le("occurred_at", to)
                 .isNull("voided_at").isNull("reverse_of"))) {
             result = result.add(("DEPOSIT".equals(flow.getType()) ? flow.getAmount() : flow.getAmount().negate())
                     .multiply(orZero(flow.getFxRate())));
+        }
+        // 账户开户注资也是外部资金流入，不属于投资收益。
+        for (AstCashAccount account : accounts) {
+            if (account.getOpenedAt() == null || account.getOpenedAt().isBefore(from)
+                    || account.getOpenedAt().isAfter(to)) continue;
+            BigDecimal rate = fxToCny(fxCny, account.getCurrency());
+            if (rate == null) continue;
+            result = result.add(orZero(account.getOpeningBalance()).multiply(rate));
         }
         return result;
     }

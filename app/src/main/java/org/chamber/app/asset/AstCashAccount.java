@@ -23,6 +23,8 @@ public class AstCashAccount {
     private BigDecimal baselineBalance;
     private BigDecimal adjustment;
     private String status;
+    private Boolean locked;
+    private Boolean hidden;
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
 
@@ -52,6 +54,10 @@ public class AstCashAccount {
     public void setAdjustment(BigDecimal adjustment) { this.adjustment = adjustment; }
     public String getStatus() { return status; }
     public void setStatus(String status) { this.status = status; }
+    public Boolean getLocked() { return locked; }
+    public void setLocked(Boolean locked) { this.locked = locked; }
+    public Boolean getHidden() { return hidden; }
+    public void setHidden(Boolean hidden) { this.hidden = hidden; }
     public LocalDateTime getCreatedAt() { return createdAt; }
     public void setCreatedAt(LocalDateTime createdAt) { this.createdAt = createdAt; }
     public LocalDateTime getUpdatedAt() { return updatedAt; }

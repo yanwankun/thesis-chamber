@@ -2,12 +2,14 @@
   <div
       ref="container"
       class="chart-box"
+      :style="{ height: chartHeight + 'px' }"
       @dblclick="resetView"
   >
     <div v-if="!hasData" class="chart-empty">暂无 K 线数据</div>
     <svg
       v-else
       :viewBox="`0 0 ${chartWidth} ${chartHeight}`"
+      :style="{ height: chartHeight + 'px' }"
       class="candlestick-svg"
       :class="{ dragging: isDragging }"
       role="application"
@@ -82,18 +84,25 @@
         <line :x1="plotLeft" :x2="plotRight" :y1="lastPriceInfo.y" :y2="lastPriceInfo.y" class="last-price-line" />
         <rect
           :x="plotRight + 4"
-          :y="lastPriceInfo.y - 10"
-          width="70"
-          height="20"
+          :y="lastPriceInfo.tagTop"
+          width="76"
+          :height="lastPriceInfo.tagHeight"
           rx="3"
-          :class="lastPriceInfo.up ? 'last-price-tag-up' : 'last-price-tag-down'"
+          class="price-tag-box"
         />
         <text
-          :x="plotRight + 39"
-          :y="lastPriceInfo.y + 4"
+          :x="plotRight + 42"
+          :y="lastPriceInfo.priceY"
           text-anchor="middle"
           class="last-price-text"
         >{{ formatAxisPrice(lastPriceInfo.price) }}</text>
+        <text
+          v-if="lastPriceInfo.remaining"
+          :x="plotRight + 42"
+          :y="lastPriceInfo.tagTop + 32"
+          text-anchor="middle"
+          class="countdown-text"
+        >{{ lastPriceInfo.remaining }}</text>
       </g>
 
       <!-- 操作标记：从影线端点起引，同桶最多 3 个，其余聚合成 +N -->
@@ -130,6 +139,130 @@
         />
       </g>
 
+      <!-- 布林带：上下轨间淡填充 + 三轨线，先画避免盖住蜡烛 -->
+      <g v-if="showBoll" class="boll-layer" pointer-events="none">
+        <polygon
+          v-for="(points, index) in bollBandPolygons"
+          :key="'boll-band-' + index"
+          :points="points"
+          class="boll-band"
+        />
+        <template v-for="line in bollLines" :key="'boll-' + line.key">
+          <polyline
+            v-for="(segment, segmentIndex) in line.segments"
+            :key="line.key + '-' + segmentIndex"
+            :points="segment.map(point => point.x + ',' + point.y).join(' ')"
+            fill="none"
+            :stroke="line.color"
+            stroke-width="1"
+            stroke-linejoin="round"
+            stroke-linecap="round"
+            opacity="0.9"
+          />
+        </template>
+      </g>
+
+      <!-- 主图均线：全量序列计算后切片，缺口处自然分段 -->
+      <g v-if="showMa" class="ma-layer" pointer-events="none">
+        <template v-for="line in maLines" :key="'ma-' + line.key">
+          <polyline
+            v-for="(segment, segmentIndex) in line.segments"
+            :key="line.key + '-' + segmentIndex"
+            :points="segment.map(point => point.x + ',' + point.y).join(' ')"
+            fill="none"
+            :stroke="line.color"
+            stroke-width="1.3"
+            stroke-linejoin="round"
+            stroke-linecap="round"
+          />
+        </template>
+      </g>
+
+      <!-- 主图指标图例：悬停跟随当前桶，未悬停显示最新桶 -->
+      <g v-if="hasData" class="ma-legend" pointer-events="none">
+        <text v-if="showMa" :x="plotLeft + 6" :y="plotTop + 15">
+          <tspan
+            v-for="entry in maLegend"
+            :key="entry.label"
+            :fill="entry.color"
+          >{{ entry.label }} {{ entry.text }}</tspan>
+        </text>
+        <text v-if="bollLegend" :x="plotLeft + 6" :y="showMa ? plotTop + 33 : plotTop + 15">
+          <tspan :fill="bollLegend.color">{{ bollLegend.label }} {{ bollLegend.text }}</tspan>
+        </text>
+      </g>
+
+      <!-- 副图成交量：红涨绿跌与蜡烛一致；无量资产或开关关闭时隐藏 -->
+      <g v-if="volumePane" class="volume-layer">
+        <line class="pane-divider" :x1="plotLeft" :x2="plotRight" :y1="volumeTop - 10" :y2="volumeTop - 10" />
+        <line class="axis-line" :x1="plotLeft" :x2="plotRight" :y1="volumeBottom" :y2="volumeBottom" />
+        <text class="pane-tag" :x="plotLeft + 2" :y="volumeTop - 14">量</text>
+        <rect
+          v-for="bar in volumeBars"
+          :key="'vol-' + bar.key"
+          :x="bar.x - bar.width / 2"
+          :y="bar.y"
+          :width="bar.width"
+          :height="bar.height"
+          :fill="bar.color"
+          opacity="0.85"
+        />
+      </g>
+
+      <!-- 技术指标副图：MACD 柱+双线 / KDJ 三线 / RSI 单线，参考虚线随类型切换 -->
+      <g v-if="subPane" class="sub-indicator-layer">
+        <line class="pane-divider" :x1="plotLeft" :x2="plotRight" :y1="subPane.top - 10" :y2="subPane.top - 10" />
+        <line class="axis-line" :x1="plotLeft" :x2="plotRight" :y1="subPane.bottom" :y2="subPane.bottom" />
+        <text class="pane-tag" :x="plotLeft + 2" :y="subPane.top - 14">{{ subSeries?.label }}</text>
+        <line
+          v-for="refLine in subRefLineYs"
+          :key="'sub-ref-' + refLine.value"
+          class="indicator-ref-line"
+          :x1="plotLeft"
+          :x2="plotRight"
+          :y1="refLine.y"
+          :y2="refLine.y"
+        />
+        <line
+          v-if="subZeroY != null"
+          class="indicator-zero-line"
+          :x1="plotLeft"
+          :x2="plotRight"
+          :y1="subZeroY"
+          :y2="subZeroY"
+        />
+        <rect
+          v-for="bar in subBars"
+          :key="'sub-bar-' + bar.key"
+          :x="bar.x - bar.width / 2"
+          :y="bar.y"
+          :width="bar.width"
+          :height="bar.height"
+          :fill="bar.color"
+          opacity="0.85"
+        />
+        <template v-for="line in subLineSegments" :key="'sub-' + line.key">
+          <polyline
+            v-for="(segment, segmentIndex) in line.segments"
+            :key="line.key + '-' + segmentIndex"
+            :points="segment.map(point => point.x + ',' + point.y).join(' ')"
+            fill="none"
+            :stroke="line.color"
+            stroke-width="1.2"
+            stroke-linejoin="round"
+            stroke-linecap="round"
+          />
+        </template>
+        <text v-if="subLegend" :x="plotLeft + 6" :y="subPane.top + 14" class="sub-legend">
+          <tspan fill="#8a9088">{{ subLegend.label }}&#160;&#160;</tspan>
+          <tspan
+            v-for="part in subLegend.parts"
+            :key="part.label"
+            :fill="part.color"
+          >{{ part.label }} {{ part.text }}</tspan>
+        </text>
+      </g>
+
       <g class="axis-labels">
         <text
           v-for="tick in priceTicks"
@@ -152,6 +285,30 @@
             {{ formatAxisAmount(tick.value) }}
           </text>
         </template>
+        <template v-if="volumePane">
+          <text
+            v-for="tick in volumeTicks"
+            :key="'volume-label-' + tick.y"
+            :x="plotRight + 8"
+            :y="tick.y + 4"
+            text-anchor="start"
+            class="volume-label"
+          >
+            {{ formatAxisAmount(tick.value) }}
+          </text>
+        </template>
+        <template v-if="subPane && subTicks.length">
+          <text
+            v-for="tick in subTicks"
+            :key="'sub-label-' + tick.y"
+            :x="plotRight + 8"
+            :y="tick.y + 4"
+            text-anchor="start"
+            class="volume-label"
+          >
+            {{ formatSubValue(tick.value) }}
+          </text>
+        </template>
         <text
           v-for="tick in timeTicks"
           :key="'time-label-' + tick.key"
@@ -169,7 +326,7 @@
           :x1="hovered.x"
           :x2="hovered.x"
           :y1="plotTop"
-          :y2="plotBottom"
+          :y2="crossBottom"
         />
         <line
           class="crosshair"
@@ -178,15 +335,27 @@
           :y1="hovered.closeY"
           :y2="hovered.closeY"
         />
+        <line
+          v-if="hovered.volumeY != null"
+          class="crosshair"
+          :x1="plotLeft"
+          :x2="plotRight"
+          :y1="hovered.volumeY"
+          :y2="hovered.volumeY"
+        />
         <g :transform="`translate(${hovered.tooltipX}, ${hovered.tooltipY})`">
-          <rect class="tooltip-bg" :width="216" :height="hovered.secondaryValue == null ? 104 : 124" rx="5" />
+          <rect class="tooltip-bg" :width="232" :height="hovered.secondaryValue == null ? 138 : 162" rx="5" />
           <text class="tooltip-title" x="10" y="20">{{ formatTooltipTime(hovered.raw) }}</text>
-          <text x="10" y="40">开 {{ formatValue(hovered.open) }}</text>
-          <text x="116" y="40">高 {{ formatValue(hovered.high) }}</text>
-          <text x="10" y="60">低 {{ formatValue(hovered.low) }}</text>
-          <text x="116" y="60">收 {{ formatValue(hovered.close) }}</text>
-          <text x="10" y="84">量 {{ formatVolume(hovered.raw.volume) }}</text>
-          <text v-if="hovered.secondaryValue != null" x="10" y="106" class="tooltip-secondary">
+          <text x="10" y="42">开 {{ formatValue(hovered.open) }}</text>
+          <text x="120" y="42">高 {{ formatValue(hovered.high) }}</text>
+          <text x="10" y="62">低 {{ formatValue(hovered.low) }}</text>
+          <text x="120" y="62">收 {{ formatValue(hovered.close) }}</text>
+          <text x="10" y="84">涨 {{ formatSigned(hovered.changeAmount) }}</text>
+          <text x="120" y="84">{{ formatPercent(hovered.changeRate) }}</text>
+          <text x="10" y="104">振 {{ formatPercent(hovered.amplitude) }}</text>
+          <text x="120" y="104">量 {{ formatVolume(hovered.volume) }}</text>
+          <text x="10" y="124">额 {{ formatAxisAmount(hovered.amount) }}</text>
+          <text v-if="hovered.secondaryValue != null" x="10" y="148" class="tooltip-secondary">
             市值 {{ formatValue(hovered.secondaryValue) }} CNY
           </text>
         </g>
@@ -198,6 +367,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { toArray } from '../utils/format';
+import { boll, kdj, macd, rsi, sma } from '../utils/indicators';
 
 interface Candle {
   index: number;
@@ -225,6 +395,13 @@ interface SecondaryPoint {
   inferred: boolean;
 }
 
+interface IndicatorOptions {
+  ma?: boolean;
+  boll?: boolean;
+  volume?: boolean;
+  sub?: 'NONE' | 'MACD' | 'KDJ' | 'RSI';
+}
+
 const props = withDefaults(defineProps<{
   points: unknown;
   interval?: string;
@@ -235,6 +412,9 @@ const props = withDefaults(defineProps<{
   secondaryPoints?: unknown;
   secondaryYKey?: string;
   operations?: unknown;
+  indicators?: IndicatorOptions;
+  hasMoreOlder?: boolean;
+  hasMoreNewer?: boolean;
 }>(), {
   openKey: 'open',
   highKey: 'high',
@@ -242,19 +422,27 @@ const props = withDefaults(defineProps<{
   closeKey: 'close',
   secondaryPoints: () => [],
   secondaryYKey: 'value',
-  operations: () => []
+  operations: () => [],
+  indicators: () => ({}),
+  hasMoreOlder: false,
+  hasMoreNewer: false
 });
 
 const emit = defineEmits<{
   (e: 'bar', row: Record<string, any>): void;
   (e: 'operation', row: Record<string, any>): void;
+  (e: 'need-more', payload: { direction: 'older' | 'newer' }): void;
 }>();
 
 const container = ref<HTMLElement | null>(null);
 const chartWidth = ref(1000);
-const chartHeight = 320;
+/* Pane 栈布局：主图常驻 + 可选成交量 + 可选技术指标副图；总高度随配置动态。 */
+const MAIN_HEIGHT = 280;
+const VOLUME_HEIGHT = 88;
+const INDICATOR_HEIGHT = 96;
+const PANE_GAP = 14;
+const TIME_AXIS_HEIGHT = 42;
 const plotTop = 18;
-const plotBottom = chartHeight - 42;
 const MIN_VIEW_BARS = 20;
 const MAX_VIEW_BARS = 200;
 const DEFAULT_VIEW_BARS = 80;
@@ -279,6 +467,44 @@ const numeric = (row: Record<string, any>, key: string): number | null => {
   return Number.isFinite(value) ? value : null;
 };
 
+/* ===== 主图均线：基于全量收盘序列计算，避免可视窗口边界截断 ===== */
+const MA_DEFS = [
+  { key: 'MA5', period: 5, color: '#d97706' },
+  { key: 'MA10', period: 10, color: '#7c3aed' },
+  { key: 'MA20', period: 20, color: '#2563eb' }
+];
+
+/* 派生指标只在启用时计算；关闭开关不产生计算开销。 */
+const indicatorOpts = computed<Required<IndicatorOptions>>(() => ({
+  ma: props.indicators?.ma !== false,
+  boll: props.indicators?.boll === true,
+  volume: props.indicators?.volume !== false,
+  sub: props.indicators?.sub ?? 'NONE'
+}));
+const showMa = computed(() => indicatorOpts.value.ma);
+const showBoll = computed(() => indicatorOpts.value.boll);
+
+const closeSeries = computed(() => rows.value.map(row => numeric(row, props.closeKey)));
+const highSeries = computed(() => rows.value.map(row => numeric(row, props.highKey)));
+const lowSeries = computed(() => rows.value.map(row => numeric(row, props.lowKey)));
+
+const maFull = computed(() => {
+  const result: Record<string, Array<number | null>> = {};
+  for (const def of MA_DEFS) result[def.key] = sma(closeSeries.value, def.period);
+  return result;
+});
+
+const bollFull = computed(() => showBoll.value ? boll(closeSeries.value, 20, 2) : []);
+const macdFull = computed(() => indicatorOpts.value.sub === 'MACD'
+  ? macd(closeSeries.value, 12, 26, 9)
+  : { dif: [], dea: [], hist: [] });
+const kdjFull = computed(() => indicatorOpts.value.sub === 'KDJ'
+  ? kdj(highSeries.value, lowSeries.value, closeSeries.value, 9, 3, 3)
+  : { k: [], d: [], j: [] });
+const rsiFull = computed(() => indicatorOpts.value.sub === 'RSI'
+  ? rsi(closeSeries.value, 14)
+  : []);
+
 const bounds = computed(() => {
   const values = visibleRows.value.flatMap(row => [
     numeric(row, props.highKey),
@@ -286,6 +512,19 @@ const bounds = computed(() => {
     numeric(row, props.openKey),
     numeric(row, props.closeKey)
   ]).filter((value): value is number => value !== null);
+  /* 均线/布林带平滑值可能越过当根高低点，bounds 一并纳入避免裁剪。 */
+  const visibleEnd = startIndex.value + visibleCount.value;
+  for (const def of MA_DEFS) {
+    for (const value of maFull.value[def.key].slice(startIndex.value, visibleEnd)) {
+      if (value !== null) values.push(value);
+    }
+  }
+  if (showBoll.value) {
+    for (const band of bollFull.value.slice(startIndex.value, visibleEnd)) {
+      if (band.upper !== null) values.push(band.upper);
+      if (band.lower !== null) values.push(band.lower);
+    }
+  }
   if (!values.length) return null;
   const rawMin = Math.min(...values);
   const rawMax = Math.max(...values);
@@ -316,6 +555,31 @@ function parseTimeMillis(value: unknown): number | null {
   return Number.isNaN(date.getTime()) ? null : date.getTime();
 }
 
+/* ===== 实时桶倒计时：与 MarketView.LIVE_BUCKET_MS 同口径，按周期长度算收线剩余时间 ===== */
+const INTERVAL_MS: Record<string, number> = {
+  '5M': 300_000, '1H': 3_600_000, '4H': 14_400_000, '1D': 86_400_000,
+  '1M': 30 * 86_400_000, '1Y': 365 * 86_400_000
+};
+const clockMs = ref(Date.now());
+let clockTimer: number | null = null;
+
+function remainingText(row: Record<string, any>): string | null {
+  const stepMs = INTERVAL_MS[String(props.interval ?? '')];
+  const start = parseTimeMillis(row.bucketStart);
+  if (!stepMs || start === null) return null;
+  const remainMs = start + stepMs - clockMs.value;
+  if (remainMs <= 0) return '00:00';
+  const totalSec = Math.floor(remainMs / 1000);
+  const days = Math.floor(totalSec / 86400);
+  const hours = Math.floor((totalSec % 86400) / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  const pad = (value: number) => String(value).padStart(2, '0');
+  if (days > 0) return `${days}天 ${pad(hours)}:${pad(minutes)}`;
+  if (hours > 0) return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+  return `${pad(minutes)}:${pad(seconds)}`;
+}
+
 const hasSecondary = computed(() => secondaryRows.value
   .some(row => {
     const time = parseTimeMillis(row.bucketStart ?? row.capturedAt);
@@ -328,7 +592,6 @@ const hasSecondary = computed(() => secondaryRows.value
 const plotLeft = computed(() => (hasSecondary.value ? 64 : 18));
 const plotRight = computed(() => chartWidth.value - (hasSecondary.value ? 100 : 96));
 const plotWidth = computed(() => Math.max(1, plotRight.value - plotLeft.value));
-const plotHeight = plotBottom - plotTop;
 /*
  * 币安式布局：最后一根与右轴之间保留固定像素宽度的“未来”空隙。
  * 之前按槽位数预留，K 线越少（滚轮放大后）空隙占比越大；改为固定像素后
@@ -346,10 +609,352 @@ const contentLeft = computed(() => {
 });
 
 const yForPrice = (price: number): number => {
-  if (!bounds.value) return plotBottom;
+  if (!bounds.value) return plotBottom.value;
   const span = bounds.value.max - bounds.value.min;
-  return plotBottom - ((price - bounds.value.min) / span) * plotHeight;
+  return plotBottom.value - ((price - bounds.value.min) / span) * plotHeight.value;
 };
+
+/* 折线段通用构建：null 断开，缺口处不连线避免误导；y 映射由调用方决定。 */
+function buildLineSegments(
+  values: Array<number | null>,
+  yMapper: (value: number) => number
+): Array<Array<{ x: number; y: number; value: number }>> {
+  const segments: Array<Array<{ x: number; y: number; value: number }>> = [];
+  let current: Array<{ x: number; y: number; value: number }> = [];
+  values.forEach((value, index) => {
+    if (value === null || !Number.isFinite(value)) {
+      if (current.length > 1) segments.push(current);
+      current = [];
+      return;
+    }
+    current.push({
+      x: contentLeft.value + step.value * index + step.value / 2,
+      y: yMapper(value),
+      value
+    });
+  });
+  if (current.length > 1) segments.push(current);
+  return segments;
+}
+
+function buildMaSegments(values: Array<number | null>): Array<Array<{ x: number; y: number; value: number }>> {
+  return buildLineSegments(values, yForPrice);
+}
+
+const maLines = computed(() => showMa.value ? MA_DEFS.map(def => ({
+  key: def.key,
+  color: def.color,
+  segments: buildMaSegments(maFull.value[def.key]
+    .slice(startIndex.value, startIndex.value + visibleCount.value))
+})) : []);
+
+/* 布林带：上下轨间淡填充 + 三轨线；任一轨缺失即断段。 */
+const bollSlice = computed(() => showBoll.value
+  ? bollFull.value.slice(startIndex.value, startIndex.value + visibleCount.value)
+  : []);
+
+const bollBandPolygons = computed(() => {
+  const result: string[] = [];
+  let upperPts: Array<{ x: number; y: number }> = [];
+  let lowerPts: Array<{ x: number; y: number }> = [];
+  const flush = () => {
+    if (upperPts.length > 1 && lowerPts.length === upperPts.length) {
+      const outline = [...upperPts, ...lowerPts.slice().reverse()];
+      result.push(outline.map(point => point.x + ',' + point.y).join(' '));
+    }
+    upperPts = [];
+    lowerPts = [];
+  };
+  bollSlice.value.forEach((band, index) => {
+    const x = contentLeft.value + step.value * index + step.value / 2;
+    if (band.upper === null || band.lower === null) {
+      flush();
+      return;
+    }
+    upperPts.push({ x, y: yForPrice(band.upper) });
+    lowerPts.push({ x, y: yForPrice(band.lower) });
+  });
+  flush();
+  return result;
+});
+
+const bollLines = computed(() => [
+  { key: 'BOLL-U', color: '#64748b', field: 'upper' as const },
+  { key: 'BOLL-M', color: '#94a3b8', field: 'mid' as const },
+  { key: 'BOLL-L', color: '#64748b', field: 'lower' as const }
+].map(def => ({
+  key: def.key,
+  color: def.color,
+  segments: buildMaSegments(bollSlice.value.map(band => band[def.field]))
+})));
+
+const hoverGlobalIndex = computed(() => {
+  const relative = hoverIndex.value === null
+    ? visibleCount.value - 1
+    : clampNumber(hoverIndex.value, 0, visibleCount.value - 1);
+  return startIndex.value + relative;
+});
+
+const maLegend = computed(() => MA_DEFS.map(def => {
+  const value = maFull.value[def.key]?.[hoverGlobalIndex.value] ?? null;
+  return {
+    label: def.key,
+    color: def.color,
+    text: (value === null ? '—' : formatAxisPrice(value)) + '\u00A0\u00A0\u00A0'
+  };
+}));
+
+const bollLegend = computed(() => {
+  if (!showBoll.value) return null;
+  const band = bollFull.value[hoverGlobalIndex.value];
+  if (!band) return { label: 'BOLL(20,2)', color: '#64748b', text: '—' };
+  const fmt = (value: number | null) => value === null ? '—' : formatAxisPrice(value);
+  return {
+    label: 'BOLL(20,2)',
+    color: '#64748b',
+    text: `${fmt(band.upper)}\u00A0/\u00A0${fmt(band.mid)}\u00A0/\u00A0${fmt(band.lower)}`
+  };
+});
+
+/* ===== 副图成交量：零值/缺失不画柱，整体无量时隐藏 pane ===== */
+const hasVolume = computed(() => visibleRows.value.some(row => (numeric(row, 'volume') ?? 0) > 0));
+
+const volumeBounds = computed(() => {
+  if (!hasVolume.value) return null;
+  const values = visibleRows.value
+    .map(row => numeric(row, 'volume'))
+    .filter((value): value is number => value !== null && value > 0);
+  if (!values.length) return null;
+  return { max: Math.max(...values) * 1.08 };
+});
+
+const yForVolume = (value: number): number => {
+  const max = volumeBounds.value?.max ?? 1;
+  const ratio = Math.max(0, Math.min(1, value / max));
+  return volumeBottom.value - ratio * volumeHeight.value;
+};
+
+const volumeBars = computed(() => {
+  if (!volumeBounds.value) return [];
+  const candleWidth = Math.max(2, Math.min(56, step.value * 0.62));
+  return visibleRows.value.flatMap((row, index) => {
+    const volume = numeric(row, 'volume');
+    if (volume === null || volume <= 0) return [];
+    const open = numeric(row, props.openKey);
+    const close = numeric(row, props.closeKey);
+    const color = open !== null && close !== null && close < open ? '#2e6350' : '#ae3529';
+    const y = yForVolume(volume);
+    return [{
+      key: String(row.bucketStart ?? index),
+      x: contentLeft.value + step.value * index + step.value / 2,
+      width: candleWidth,
+      y,
+      height: Math.max(1, volumeBottom.value - y),
+      color
+    }];
+  });
+});
+
+const volumeTicks = computed(() => {
+  if (!volumeBounds.value) return [];
+  const count = 3;
+  return Array.from({ length: count }, (_, index) => {
+    const ratio = index / (count - 1);
+    return { value: volumeBounds.value!.max * (1 - ratio), y: volumeTop.value + ratio * volumeHeight.value };
+  });
+});
+
+/* ===== Pane 栈几何：主图常驻；成交量按开关+数据，指标副图按开关 ===== */
+const showVolume = computed(() => indicatorOpts.value.volume && hasVolume.value);
+
+const layout = computed(() => {
+  const mainBottom = plotTop + MAIN_HEIGHT;
+  let next = mainBottom;
+  let volume: { top: number; bottom: number; height: number } | null = null;
+  if (showVolume.value) {
+    volume = { top: next + PANE_GAP, bottom: next + PANE_GAP + VOLUME_HEIGHT, height: VOLUME_HEIGHT };
+    next = volume.bottom;
+  }
+  let sub: { top: number; bottom: number; height: number } | null = null;
+  if (indicatorOpts.value.sub !== 'NONE') {
+    sub = { top: next + PANE_GAP, bottom: next + PANE_GAP + INDICATOR_HEIGHT, height: INDICATOR_HEIGHT };
+    next = sub.bottom;
+  }
+  return {
+    main: { top: plotTop, bottom: mainBottom, height: MAIN_HEIGHT },
+    volume,
+    sub,
+    totalHeight: next + TIME_AXIS_HEIGHT
+  };
+});
+
+const plotBottom = computed(() => layout.value.main.bottom);
+const plotHeight = computed(() => layout.value.main.height);
+const volumePane = computed(() => layout.value.volume);
+const volumeTop = computed(() => layout.value.volume?.top ?? 0);
+const volumeBottom = computed(() => layout.value.volume?.bottom ?? 0);
+const volumeHeight = computed(() => layout.value.volume?.height ?? 0);
+const subPane = computed(() => layout.value.sub);
+const chartHeight = computed(() => layout.value.totalHeight);
+const crossBottom = computed(() => subPane.value?.bottom ?? volumePane.value?.bottom ?? plotBottom.value);
+
+/* ===== 技术指标副图：MACD / KDJ / RSI 三选一，值域按可见数据自适应 ===== */
+interface SubLineDef { key: string; color: string; values: Array<number | null>; }
+
+const subSeries = computed(() => {
+  const start = startIndex.value;
+  const end = startIndex.value + visibleCount.value;
+  const slice = (values: Array<number | null>) => values.slice(start, end);
+  const kind = indicatorOpts.value.sub;
+  if (kind === 'MACD') {
+    return {
+      kind,
+      label: 'MACD (12,26,9)',
+      lines: [
+        { key: 'DIF', color: '#f0a30a', values: slice(macdFull.value.dif) },
+        { key: 'DEA', color: '#2563eb', values: slice(macdFull.value.dea) }
+      ] as SubLineDef[],
+      bars: slice(macdFull.value.hist) as Array<number | null> | null,
+      refs: [] as number[],
+      zeroLine: true
+    };
+  }
+  if (kind === 'KDJ') {
+    return {
+      kind,
+      label: 'KDJ (9,3,3)',
+      lines: [
+        { key: 'K', color: '#2563eb', values: slice(kdjFull.value.k) },
+        { key: 'D', color: '#d97706', values: slice(kdjFull.value.d) },
+        { key: 'J', color: '#7c3aed', values: slice(kdjFull.value.j) }
+      ] as SubLineDef[],
+      bars: null,
+      refs: [20, 80] as number[],
+      zeroLine: false
+    };
+  }
+  if (kind === 'RSI') {
+    return {
+      kind,
+      label: 'RSI (14)',
+      lines: [
+        { key: 'RSI14', color: '#7c3aed', values: slice(rsiFull.value) }
+      ] as SubLineDef[],
+      bars: null,
+      refs: [30, 70] as number[],
+      zeroLine: false
+    };
+  }
+  return null;
+});
+
+const subBounds = computed(() => {
+  const series = subSeries.value;
+  const pane = subPane.value;
+  if (!series || !pane) return null;
+  const values: number[] = [];
+  if (series.zeroLine) values.push(0);
+  for (const refValue of series.refs) values.push(refValue);
+  for (const line of series.lines) {
+    for (const value of line.values) if (value !== null && Number.isFinite(value)) values.push(value);
+  }
+  if (series.bars) {
+    for (const value of series.bars) if (value !== null && Number.isFinite(value)) values.push(value);
+  }
+  if (!values.length) return null;
+  const rawMin = Math.min(...values);
+  const rawMax = Math.max(...values);
+  const span = rawMax === rawMin ? Math.max(Math.abs(rawMax), 1) : rawMax - rawMin;
+  const padding = span * 0.1;
+  return { min: rawMin - padding, max: rawMax + padding };
+});
+
+const yForSub = (value: number): number => {
+  const pane = subPane.value;
+  const boundsValue = subBounds.value;
+  if (!pane || !boundsValue) return pane ? pane.bottom : 0;
+  const span = boundsValue.max - boundsValue.min;
+  return pane.bottom - ((value - boundsValue.min) / span) * pane.height;
+};
+
+const subLineSegments = computed(() => {
+  const series = subSeries.value;
+  if (!series || !subBounds.value) return [];
+  return series.lines.map(line => ({
+    key: line.key,
+    color: line.color,
+    segments: buildLineSegments(line.values, yForSub)
+  }));
+});
+
+const subBars = computed(() => {
+  const series = subSeries.value;
+  const pane = subPane.value;
+  if (!series?.bars || !pane || !subBounds.value) return [];
+  const width = Math.max(1.5, Math.min(56, step.value * 0.62));
+  const zeroY = yForSub(0);
+  return series.bars.flatMap((value, index) => {
+    if (value === null || !Number.isFinite(value) || value === 0) return [];
+    const yValue = yForSub(value);
+    return [{
+      key: index,
+      x: contentLeft.value + step.value * index + step.value / 2,
+      width,
+      y: Math.min(yValue, zeroY),
+      height: Math.max(1, Math.abs(zeroY - yValue)),
+      color: value >= 0 ? '#ae3529' : '#2e6350'
+    }];
+  });
+});
+
+const subRefLineYs = computed(() => {
+  const series = subSeries.value;
+  if (!series || !subBounds.value) return [];
+  return series.refs.map(value => ({ value, y: yForSub(value) }));
+});
+
+const subZeroY = computed(() => (subSeries.value?.zeroLine && subBounds.value ? yForSub(0) : null));
+
+const subTicks = computed(() => {
+  const boundsValue = subBounds.value;
+  const pane = subPane.value;
+  if (!boundsValue || !pane) return [];
+  const count = 3;
+  return Array.from({ length: count }, (_, index) => {
+    const ratio = index / (count - 1);
+    const value = boundsValue.max - ratio * (boundsValue.max - boundsValue.min);
+    return { value, y: pane.top + ratio * pane.height };
+  });
+});
+
+const subLegend = computed(() => {
+  const series = subSeries.value;
+  if (!series) return null;
+  const relative = hoverGlobalIndex.value - startIndex.value;
+  const parts = series.lines.map(line => {
+    const value = line.values[relative] ?? null;
+    return {
+      label: line.key,
+      color: line.color,
+      text: (value === null ? '—' : formatSubValue(value)) + '\u00A0\u00A0\u00A0'
+    };
+  });
+  if (series.kind === 'MACD' && series.bars) {
+    const value = series.bars[relative] ?? null;
+    parts.push({
+      label: 'MACD',
+      color: '#666b63',
+      text: (value === null ? '—' : formatSubValue(value)) + '\u00A0\u00A0\u00A0'
+    });
+  }
+  return { label: series.label, parts };
+});
+
+function formatSubValue(value: number): string {
+  const abs = Math.abs(value);
+  const digits = abs >= 100 ? 2 : abs >= 1 ? 3 : 4;
+  return value.toLocaleString('zh-CN', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
 
 /* 时间→x：在相邻两个 K 线桶之间线性插值；副序列各按自己的有效时刻落轴。 */
 function xForTime(time: number): number | null {
@@ -398,8 +1003,8 @@ const secondaryBounds = computed(() => {
 });
 
 const yForSecondary = (value: number): number => {
-  if (!secondaryBounds.value) return plotBottom;
-  return plotBottom - ((value - secondaryBounds.value.min) / secondaryBounds.value.span) * plotHeight;
+  if (!secondaryBounds.value) return plotBottom.value;
+  return plotBottom.value - ((value - secondaryBounds.value.min) / secondaryBounds.value.span) * plotHeight.value;
 };
 
 const secondaryMapped = computed<SecondaryPoint[]>(() => {
@@ -464,6 +1069,7 @@ const secondaryCarrySegments = computed(() => {
 const OPERATION_LABELS: Record<string, string> = {
   BUY: 'B',
   SELL: 'S',
+  OPEN: 'O',
   DEPOSIT: 'IN',
   WITHDRAW: 'OUT',
   REVERSE: 'R'
@@ -495,8 +1101,8 @@ const operationMarks = computed(() => {
     const candle = plotted.value.find(item => item.index === index);
     const anchorY = candle
       ? (candle.highY + candle.lowY) / 2
-      : plotTop + plotHeight / 2;
-    const direction = anchorY > plotTop + plotHeight / 2 ? -1 : 1;
+      : plotTop + plotHeight.value / 2;
+    const direction = anchorY > plotTop + plotHeight.value / 2 ? -1 : 1;
     const edgeY = candle
       ? (direction < 0 ? candle.highY : candle.lowY)
       : anchorY;
@@ -507,7 +1113,7 @@ const operationMarks = computed(() => {
         kind,
         label: OPERATION_LABELS[kind] ?? kind.slice(0, 2),
         x: candle ? candle.x : contentLeft.value + step.value * index + step.value / 2,
-        y: clampNumber(edgeY + direction * (14 + position * 16), plotTop + 10, plotBottom - 10),
+        y: clampNumber(edgeY + direction * (14 + position * 16), plotTop + 10, plotBottom.value - 10),
         op: operation
       });
     });
@@ -520,13 +1126,13 @@ const operationAggregates = computed(() => {
   for (const [index, list] of operationGroups.value) {
     if (list.length <= 3) continue;
     const candle = plotted.value.find(item => item.index === index);
-    const anchorY = candle ? (candle.highY + candle.lowY) / 2 : plotTop + plotHeight / 2;
-    const direction = anchorY > plotTop + plotHeight / 2 ? -1 : 1;
+    const anchorY = candle ? (candle.highY + candle.lowY) / 2 : plotTop + plotHeight.value / 2;
+    const direction = anchorY > plotTop + plotHeight.value / 2 ? -1 : 1;
     const edgeY = candle ? (direction < 0 ? candle.highY : candle.lowY) : anchorY;
     result.push({
       key: `agg-${index}`,
       x: candle ? candle.x : contentLeft.value + step.value * index + step.value / 2,
-      y: clampNumber(edgeY + direction * (14 + 3 * 16), plotTop + 10, plotBottom - 10),
+      y: clampNumber(edgeY + direction * (14 + 3 * 16), plotTop + 10, plotBottom.value - 10),
       count: list.length - 3
     });
   }
@@ -571,11 +1177,24 @@ const lastPriceInfo = computed(() => {
     const close = numeric(rows[index], props.closeKey);
     if (close === null) continue;
     const prev = index > 0 ? numeric(rows[index - 1], props.closeKey) : null;
+    const isLive = rows[index].live === true;
+    const y = yForPrice(close);
+    const remaining = isLive ? remainingText(rows[index]) : null;
+    // 价格与倒计时合为一个标签：有倒计时时加高，整体垂直居中并夹在图内。
+    const tagHeight = remaining ? 40 : 22;
+    const tagTop = Math.max(
+      plotTop + 2,
+      Math.min(y - tagHeight / 2, plotBottom.value - tagHeight - 2)
+    );
     return {
       price: close,
-      live: rows[index].live === true,
+      live: isLive,
       up: prev === null ? true : close >= prev,
-      y: yForPrice(close)
+      y,
+      remaining,
+      tagTop,
+      tagHeight,
+      priceY: tagTop + (remaining ? 17 : 15)
     };
   }
   return null;
@@ -587,7 +1206,7 @@ const priceTicks = computed(() => {
   return Array.from({ length: count }, (_, index) => {
     const ratio = index / (count - 1);
     const value = bounds.value!.max - ratio * (bounds.value!.max - bounds.value!.min);
-    return { value, y: plotTop + ratio * plotHeight };
+    return { value, y: plotTop + ratio * plotHeight.value };
   }).filter(tick => {
     // 最新价标签附近的刻度让位，避免重叠。
     const current = lastPriceInfo.value;
@@ -601,7 +1220,7 @@ const secondaryTicks = computed(() => {
   return Array.from({ length: count }, (_, index) => {
     const ratio = index / (count - 1);
     const value = secondaryBounds.value!.max - ratio * secondaryBounds.value!.span;
-    return { value, y: plotTop + ratio * plotHeight };
+    return { value, y: plotTop + ratio * plotHeight.value };
   });
 });
 
@@ -646,11 +1265,30 @@ const hovered = computed(() => {
     }
     secondaryValue = nearest?.value ?? null;
   }
+  /* 涨跌/振幅以全量序列前一根收盘为基准，跨页滚动数值连续。 */
+  const globalIndex = startIndex.value + index;
+  const prevClose = globalIndex > 0 ? numeric(rows.value[globalIndex - 1], props.closeKey) : null;
+  const changeAmount = prevClose === null ? null : item.close - prevClose;
+  const changeRate = prevClose !== null && prevClose !== 0
+    ? (item.close - prevClose) / prevClose * 100
+    : null;
+  const amplitude = prevClose !== null && prevClose !== 0
+    ? (item.high - item.low) / prevClose * 100
+    : null;
+  const volume = numeric(item.raw, 'volume');
+  const amount = numeric(item.raw, 'amount');
+  const volumeY = volume !== null && volume > 0 && volumeBounds.value ? yForVolume(volume) : null;
   return {
     ...item,
     secondaryValue,
-    tooltipX: Math.min(plotRight.value - 222, Math.max(plotLeft.value + 4, item.x + 12)),
-    tooltipY: Math.max(plotTop + 4, item.closeY - 132)
+    changeAmount,
+    changeRate,
+    amplitude,
+    volume,
+    amount,
+    volumeY,
+    tooltipX: Math.min(plotRight.value - 238, Math.max(plotLeft.value + 4, item.x + 12)),
+    tooltipY: Math.max(plotTop + 4, item.closeY - 160)
   };
 });
 
@@ -671,7 +1309,8 @@ function formatAxisPrice(value: number): string {
 }
 
 /* 金额轴用万位缩写：386,000.00 -> 38.6万，避免右侧轴区溢出。 */
-function formatAxisAmount(value: number): string {
+function formatAxisAmount(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return '—';
   const abs = Math.abs(value);
   if (abs >= 100000000) return `${(value / 100000000).toFixed(2)}亿`;
   if (abs >= 10000) return `${(value / 10000).toFixed(abs >= 1000000 ? 0 : 1)}万`;
@@ -682,6 +1321,17 @@ function formatVolume(value: unknown): string {
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return '—';
   return parsed.toLocaleString('zh-CN', { maximumFractionDigits: 0 });
+}
+
+function formatSigned(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return '—';
+  const sign = value >= 0 ? '+' : '';
+  return sign + value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+}
+
+function formatPercent(value: number | null): string {
+  if (value === null || !Number.isFinite(value)) return '—';
+  return `${value >= 0 ? '+' : ''}${value.toFixed(2)}%`;
 }
 
 function formatAxisTime(row: Record<string, any>, includeYear = false): string {
@@ -705,12 +1355,27 @@ function formatTooltipTime(row: Record<string, any>): string {
   return formatAxisTime(row, true);
 }
 
+const EDGE_LOAD_THRESHOLD = 8;
+
 function setStart(index: number): void {
   startIndex.value = Math.max(0, Math.min(maxStart.value, index));
 }
 
+/** 用未截断的目标索引判断越界，避免 clamp 后永远看不到边缘加载信号。 */
+function requestMoreIfNeeded(requestedStart: number): void {
+  if (requestedStart < EDGE_LOAD_THRESHOLD && props.hasMoreOlder) emit('need-more', { direction: 'older' });
+  if (requestedStart > maxStart.value - EDGE_LOAD_THRESHOLD && props.hasMoreNewer) emit('need-more', { direction: 'newer' });
+}
+
+/** 前置更早数据后调用，保持原可视桶不跳位。 */
+function shiftStart(count: number): void {
+  setStart(startIndex.value + count);
+}
+
 function panBy(delta: number): void {
-  setStart(startIndex.value + delta);
+  const requested = startIndex.value + delta;
+  setStart(requested);
+  requestMoreIfNeeded(requested);
 }
 
 function resetView(): void {
@@ -721,14 +1386,29 @@ function resetView(): void {
 function handleWheel(event: WheelEvent): void {
   if (rows.value.length <= MIN_VIEW_BARS) return;
   event.preventDefault();
-  // K 线滚轮缩放同样固定右端最新桶；放大时只移动起始索引，缩小时向左扩展。
+  // 滚轮缩放：正在看最新区间时固定最新一根；历史区间时固定当前视窗右端那根。
   const deltaY = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
   const factor = Math.exp(clampNumber(deltaY, -160, 160) * 0.0022);
-  const nextBars = Math.round(clampNumber(viewBars.value * factor, MIN_VIEW_BARS, Math.max(MAX_VIEW_BARS, rows.value.length)));
+  const nextBars = Math.round(clampNumber(
+    viewBars.value * factor,
+    MIN_VIEW_BARS,
+    Math.min(MAX_VIEW_BARS, rows.value.length)
+  ));
   if (nextBars === viewBars.value) return;
+  const anchoredToLatest = startIndex.value >= maxStart.value;
+  const currentRight = startIndex.value + visibleCount.value - 1;
   viewBars.value = nextBars;
-  setStart(rows.value.length - visibleCount.value);
+  if (anchoredToLatest) {
+    setStart(rows.value.length - visibleCount.value);
+    if (nextBars >= MAX_VIEW_BARS && startIndex.value <= EDGE_LOAD_THRESHOLD && props.hasMoreOlder) {
+      emit('need-more', { direction: 'older' });
+    }
+  } else {
+    setStart(currentRight - visibleCount.value + 1);
+  }
 }
+
+defineExpose({ shiftStart, resetView });
 
 function clampNumber(value: number, minimum: number, maximum: number): number {
   return Math.min(maximum, Math.max(minimum, value));
@@ -750,7 +1430,9 @@ function movePan(event: PointerEvent): void {
     if (!rect.width) return;
     const deltaX = (dragStartX.value - event.clientX) * chartWidth.value / rect.width;
     const deltaBars = Math.round(deltaX / step.value);
-    setStart(dragStartIndex.value + deltaBars);
+    const requested = dragStartIndex.value + deltaBars;
+    setStart(requested);
+    requestMoreIfNeeded(requested);
     return;
   }
   if (event.pointerType === 'touch') return;
@@ -787,9 +1469,41 @@ function emitOperation(row: Record<string, any>): void {
   emit('operation', row);
 }
 
-watch(rows, () => {
+/* 数据更新分三类：同桶价格刷新（不动视窗）、前置更早数据（平移视窗）、切换周期/最新数据（回到右端）。 */
+const lastView = { first: '', last: '', length: 0, interval: '' };
+let intervalResetPending = false;
+watch([rows, () => props.interval], () => {
+  const first = String(rows.value[0]?.bucketStart ?? '');
+  const last = String(rows.value[rows.value.length - 1]?.bucketStart ?? '');
+  const length = rows.value.length;
+  const intervalChanged = (props.interval ?? '') !== lastView.interval;
+  // 周期变化先出现在旧数据上；等新周期数据到达时仍必须强制回到右端。
+  if (intervalChanged) intervalResetPending = true;
+  if (!intervalChanged && !intervalResetPending
+      && length === lastView.length && first === lastView.first && last === lastView.last) return;
+
+  let addedBefore = 0;
+  if (!intervalChanged && !intervalResetPending && lastView.length > 0 && first < lastView.first) {
+    while (addedBefore < length && String(rows.value[addedBefore].bucketStart) < lastView.first) addedBefore += 1;
+  }
+  const rightmost = Math.max(0, length - Math.min(viewBars.value, length));
+  if (addedBefore > 0) {
+    startIndex.value = Math.min(startIndex.value + addedBefore, rightmost);
+  } else if (intervalChanged || intervalResetPending
+      || lastView.length === 0 || !length || last <= lastView.last) {
+    setStart(rightmost);
+  } else {
+    // 新桶追加时：只有切换前已贴住右端才跟随最新；浏览历史区间则不跳位。
+    const previousMaxStart = Math.max(0, lastView.length - Math.min(viewBars.value, lastView.length));
+    const wasAnchoredToLatest = startIndex.value >= previousMaxStart;
+    setStart(last > lastView.last && wasAnchoredToLatest ? rightmost : startIndex.value);
+  }
+  intervalResetPending = false;
+  lastView.first = first;
+  lastView.last = last;
+  lastView.length = length;
+  lastView.interval = props.interval ?? '';
   hoverIndex.value = null;
-  setStart(Math.max(0, rows.value.length - visibleCount.value));
 }, { flush: 'post' });
 
 watch(() => props.secondaryPoints, () => {
@@ -806,24 +1520,29 @@ onMounted(() => {
   chartWidth.value = Math.max(320, container.value.clientWidth);
   container.value.addEventListener('wheel', handleWheel, { passive: false });
   setStart(Math.max(0, rows.value.length - visibleCount.value));
+  clockMs.value = Date.now();
+  clockTimer = window.setInterval(() => { clockMs.value = Date.now(); }, 1000);
 });
 
 onBeforeUnmount(() => {
   container.value?.removeEventListener('wheel', handleWheel);
   resizeObserver?.disconnect();
+  if (clockTimer !== null) {
+    window.clearInterval(clockTimer);
+    clockTimer = null;
+  }
 });
 </script>
 
 <style scoped>
+/* 高度由内联 style 绑定 chartHeight，覆盖 global.css 的固定 300px（与 LineChart 同一策略）。 */
 .chart-box {
   width: 100%;
-  height: 320px;
 }
 
 .candlestick-svg {
   display: block;
   width: 100%;
-  height: 320px;
   cursor: grab;
   touch-action: pan-y;
   user-select: none;
@@ -852,6 +1571,52 @@ onBeforeUnmount(() => {
 
 .axis-labels .secondary-label {
   fill: #8a6d3b;
+}
+
+.axis-labels .volume-label {
+  fill: #666b63;
+  font-size: 10px;
+}
+
+.pane-divider {
+  stroke: #dfe2d9;
+  stroke-width: 1;
+}
+
+.pane-tag {
+  fill: #8a9088;
+  font-size: 10px;
+}
+
+.volume-layer rect {
+  shape-rendering: crispEdges;
+}
+
+.ma-legend text {
+  font-size: 11px;
+  font-weight: 600;
+  font-family: "Cascadia Mono", Consolas, monospace;
+}
+
+.boll-band {
+  fill: rgba(37, 99, 235, 0.06);
+  stroke: none;
+}
+
+.indicator-ref-line {
+  stroke: #dfe2d9;
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+}
+
+.indicator-zero-line {
+  stroke: #b8bdb3;
+  stroke-width: 1;
+}
+
+.sub-legend {
+  font-size: 10px;
+  font-family: "Cascadia Mono", Consolas, monospace;
 }
 
 .candle {
@@ -950,18 +1715,22 @@ onBeforeUnmount(() => {
   stroke-dasharray: 4 4;
 }
 
-.last-price-layer .last-price-tag-up {
-  fill: #ae3529;
+/* 最新价 + 倒计时合体标签：深色圆角框、细描边，仿交易所价签 */
+.last-price-layer .price-tag-box {
+  fill: #2b3139;
+  stroke: #555c66;
+  stroke-width: 1;
 }
-
-.last-price-layer .last-price-tag-down {
-  fill: #2e6350;
-}
-
 .last-price-layer .last-price-text {
-  fill: #fffdf6;
-  font-size: 11px;
+  fill: #f5f7fa;
+  font-size: 13px;
   font-weight: 600;
+}
+.last-price-layer .countdown-text {
+  fill: #b9c0cb;
+  font-size: 11px;
+  font-weight: 500;
+  font-family: "Cascadia Mono", Consolas, monospace;
 }
 .candle.candle-live rect {
   fill: #f6f5ef;

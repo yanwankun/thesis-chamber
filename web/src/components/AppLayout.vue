@@ -6,22 +6,56 @@
         <span class="brand-sub">V1</span>
       </div>
 
+      <el-tooltip :content="modeHint" placement="bottom" :disabled="privacyMode || privacyConfigured">
+        <div
+          class="mode-switch"
+          :class="{ private: privacyMode }"
+          role="button"
+          tabindex="0"
+          :aria-label="modeHint"
+          @pointerdown="startHold"
+          @pointerup="cancelHold"
+          @pointerleave="cancelHold"
+          @pointercancel="cancelHold"
+          @keydown.enter.prevent="startHoldByKey"
+          @keyup.enter.prevent="cancelHold"
+        >
+          <span class="mode-dot" aria-hidden="true"></span>
+          <span class="mode-text">{{ privacyMode ? '账户私密模式' : '账户模式' }}</span>
+          <span class="mode-progress" :style="{ width: holdProgress + '%' }" aria-hidden="true"></span>
+        </div>
+      </el-tooltip>
+
       <nav class="nav-groups">
         <section v-for="group in visibleGroups" :key="group.label">
-          <h3 class="nav-group-label">
+          <button
+            v-if="group.collapsible"
+            type="button"
+            class="nav-group-label collapsible"
+            :aria-expanded="isGroupExpanded(group)"
+            @click="toggleGroup(group)"
+          >
+            <span class="nav-group-marker" aria-hidden="true"></span>
+            <span class="nav-group-text">{{ group.label }}</span>
+            <span class="nav-group-rule" aria-hidden="true"></span>
+            <span class="nav-group-caret" aria-hidden="true">{{ isGroupExpanded(group) ? '▾' : '▸' }}</span>
+          </button>
+          <h3 v-else class="nav-group-label">
             <span class="nav-group-marker" aria-hidden="true"></span>
             <span class="nav-group-text">{{ group.label }}</span>
             <span class="nav-group-rule" aria-hidden="true"></span>
           </h3>
-          <RouterLink
-            v-for="item in group.items"
-            :key="item.path"
-            :to="item.path"
-            class="nav-item"
-            :class="{ active: currentPath === item.path }"
-          >
-            <span>{{ item.title }}</span>
-          </RouterLink>
+          <template v-if="isGroupExpanded(group)">
+            <RouterLink
+              v-for="item in group.items"
+              :key="item.path"
+              :to="item.path"
+              class="nav-item"
+              :class="{ active: currentPath === item.path }"
+            >
+              <span>{{ item.title }}</span>
+            </RouterLink>
+          </template>
         </section>
       </nav>
 
@@ -57,6 +91,12 @@
     </div>
 
     <LedgerEntryDialog v-model="entryDialogVisible" />
+    <SecurityPasswordDialog
+      v-model="securityDialogVisible"
+      :initial-mode="securityDialogMode"
+      @configured="onSecurityConfigured"
+      @entered="onPrivacyEntered"
+    />
     <el-dialog v-model="passwordDialogVisible" title="修改口令" width="420px">
       <el-alert v-if="passwordError" type="error" show-icon :closable="false" :title="passwordError" class="mb" />
       <el-form label-width="88px">
@@ -78,14 +118,18 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
 import LedgerEntryDialog from './LedgerEntryDialog.vue';
+import SecurityPasswordDialog from './SecurityPasswordDialog.vue';
 import { dashboardApi } from '../api/endpoints';
 import { authState, changePasswordAndLogin, logout } from '../stores/auth';
+import { privacyStore } from '../stores/privacy';
 import { errorMessage as getErrorMessage, formatDateTime, formatPercent, toRecord } from '../utils/format';
 import { onLedgerRefreshed } from '../utils/events';
+
+const { privacyMode, configured: privacyConfigured } = privacyStore;
 
 const route = useRoute();
 const router = useRouter();
@@ -96,8 +140,39 @@ const passwordDialogVisible = ref(false);
 const changingPassword = ref(false);
 const passwordError = ref('');
 const password = reactive({ oldPassword: '', newPassword: '', confirmPassword: '' });
+const securityDialogVisible = ref(false);
+const securityDialogMode = ref<'setup' | 'verify'>('verify');
+const HOLD_MS = 2000;
+const holdProgress = ref(0);
+let holdTimer: number | null = null;
+let holdRaf: number | null = null;
+let holdStartedAt = 0;
 
-const groups = [
+const modeHint = computed(() => {
+  if (privacyMode.value) return '账户私密模式';
+  // 已设置安全密码后不再暴露入口提示，仅未设置者需要知道可以长按设置。
+  return privacyConfigured.value ? '账户模式' : '长按 2 秒可以设置安全密码';
+});
+
+interface NavItem {
+  path: string;
+  title: string;
+}
+
+interface NavGroup {
+  label: string;
+  items: NavItem[];
+  collapsible?: boolean;
+}
+
+const expandedGroups = reactive(new Set<string>(route.path === '/settings' ? ['设置'] : []));
+
+const settingsItems: NavItem[] = [
+  { path: '/settings?tab=security', title: '安全密码' },
+  { path: '/settings?tab=accounts', title: '账户设置' },
+  { path: '/settings?tab=general', title: '通用' }
+];
+const groups = computed<NavGroup[]>(() => [
   {
     label: '账目',
     items: [
@@ -111,7 +186,8 @@ const groups = [
     label: '分析',
     items: [
       { path: '/analysis', title: '分析' },
-      { path: '/returns', title: '收益明细' }
+      { path: '/returns', title: '收益明细' },
+      { path: '/market', title: '标的行情' }
     ]
   },
   {
@@ -120,9 +196,16 @@ const groups = [
       { path: '/catalog', title: '资产目录' },
       { path: '/favorites', title: '我的收藏' }
     ]
+  },
+  {
+    label: '设置',
+    collapsible: true,
+    items: privacyStore.ready.value && privacyMode.value
+      ? settingsItems
+      : settingsItems.filter(item => item.path.endsWith('tab=general'))
   }
-];
-const adminGroups = [
+]);
+const adminGroups: NavGroup[] = [
   {
     label: '账号',
     items: [
@@ -142,14 +225,27 @@ const adminGroups = [
     ]
   }
 ];
-const visibleGroups = computed(() => authState.user?.role === 'ADMIN' ? adminGroups : groups);
+const visibleGroups = computed(() => authState.user?.role === 'ADMIN' ? adminGroups : groups.value);
+
+function isGroupExpanded(group: NavGroup): boolean {
+  return !group.collapsible || expandedGroups.has(group.label);
+}
+
+function toggleGroup(group: NavGroup): void {
+  if (!group.collapsible) return;
+  if (expandedGroups.has(group.label)) {
+    expandedGroups.delete(group.label);
+  } else {
+    expandedGroups.add(group.label);
+  }
+}
 // K 线是详情页；按来源路由高亮入口菜单，避免从资产目录进入后侧边栏失去选中态。
 const currentPath = computed(() => {
   if (route.name === 'market') {
     const source = String(route.query.source ?? '');
     return ['/overview', '/assets', '/returns', '/catalog', '/favorites'].includes(`/${source}`)
       ? `/${source}`
-      : route.fullPath;
+      : '/market';
   }
   return route.fullPath;
 });
@@ -175,8 +271,62 @@ async function loadStatus(): Promise<void> {
 }
 
 async function doLogout(): Promise<void> {
+  privacyStore.exit();
   await logout();
   await router.push('/auth?mode=login');
+}
+
+function tickHold(): void {
+  if (holdTimer === null) return;
+  holdProgress.value = Math.min(100, ((Date.now() - holdStartedAt) / HOLD_MS) * 100);
+  holdRaf = window.requestAnimationFrame(tickHold);
+}
+
+function cancelHold(): void {
+  if (holdTimer !== null) {
+    window.clearTimeout(holdTimer);
+    holdTimer = null;
+  }
+  if (holdRaf !== null) {
+    window.cancelAnimationFrame(holdRaf);
+    holdRaf = null;
+  }
+  holdProgress.value = 0;
+}
+
+function startHold(): void {
+  if (!privacyStore.ready.value || holdTimer !== null) return;
+  holdStartedAt = Date.now();
+  holdTimer = window.setTimeout(() => {
+    const exiting = privacyMode.value;
+    cancelHold();
+    if (exiting) {
+      onExitPrivacy();
+    } else {
+      securityDialogMode.value = privacyConfigured.value ? 'verify' : 'setup';
+      securityDialogVisible.value = true;
+    }
+  }, HOLD_MS);
+  tickHold();
+}
+
+function startHoldByKey(event: KeyboardEvent): void {
+  if (event.repeat) return;
+  startHold();
+}
+
+function onExitPrivacy(): void {
+  cancelHold();
+  privacyStore.exit();
+  ElMessage.success('已退出账户私密模式');
+}
+
+async function onSecurityConfigured(): Promise<void> {
+  await privacyStore.refresh();
+}
+
+function onPrivacyEntered(): void {
+  ElMessage.success('已进入账户私密模式，30 分钟内有效');
 }
 
 async function doChangePassword(): Promise<void> {
@@ -205,6 +355,14 @@ async function doChangePassword(): Promise<void> {
   }
 }
 
+// 账户模式下受保护 tab 不可见：深链接或超时降级后立即回落到「通用」。
+watch([privacyMode, privacyStore.ready, () => route.query.tab], () => {
+  if (!privacyStore.ready.value || privacyMode.value) return;
+  if (route.path === '/settings' && ['security', 'accounts'].includes(String(route.query.tab))) {
+    void router.replace({ path: '/settings', query: { ...route.query, tab: 'general' } });
+  }
+});
+
 function shortcut(event: KeyboardEvent): void {
   const target = event.target as HTMLElement | null;
   const editing = target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
@@ -216,9 +374,11 @@ onMounted(() => {
     void loadStatus();
   });
   void loadStatus();
+  void privacyStore.refresh();
   window.addEventListener('keydown', shortcut);
 });
 onBeforeUnmount(() => {
+  cancelHold();
   unsubscribeLedgerRefresh?.();
   window.removeEventListener('keydown', shortcut);
 });
@@ -257,6 +417,61 @@ onBeforeUnmount(() => {
   font-size: 12px;
   font-weight: 500;
 }
+.mode-switch {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 4px 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+  user-select: none;
+  touch-action: manipulation;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+.mode-switch:hover {
+  border-color: var(--ink-3);
+  background: var(--wash);
+}
+.mode-switch.private {
+  border-color: var(--ink-3);
+  background: var(--sheet);
+}
+.mode-dot {
+  flex: 0 0 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-3);
+}
+.mode-switch.private .mode-dot {
+  background: var(--up);
+}
+.mode-text {
+  flex: 1;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.mode-switch.private .mode-text {
+  color: var(--ink);
+}
+.mode-progress {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  border-radius: 0 0 8px 8px;
+  background: var(--ink-3);
+  pointer-events: none;
+}
+.mode-switch.private .mode-progress {
+  background: var(--up);
+}
 .nav-groups {
   flex: 1;
   overflow-y: auto;
@@ -275,6 +490,24 @@ onBeforeUnmount(() => {
   cursor: default;
   user-select: none;
 }
+button.nav-group-label {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+button.nav-group-label:hover {
+  color: var(--ink);
+}
+
+.nav-group-caret {
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
 .nav-group-marker {
   flex: 0 0 4px;
   width: 4px;
@@ -379,6 +612,10 @@ onBeforeUnmount(() => {
   }
   .brand {
     padding-bottom: 16px;
+  }
+  .mode-switch {
+    margin: 0 0 12px;
+    display: inline-flex;
   }
   .nav-groups {
     display: flex;

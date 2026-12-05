@@ -64,6 +64,12 @@ const router = createRouter({
           meta: { title: '现金', roles: ['USER'] }
         },
         {
+          path: 'settings',
+          name: 'settings',
+          component: () => import('../views/SettingsView.vue'),
+          meta: { title: '设置', roles: ['USER'] }
+        },
+        {
           path: 'favorites',
           name: 'favorites',
           component: () => import('../views/FavoritesView.vue'),
@@ -76,7 +82,7 @@ const router = createRouter({
           meta: { title: '管理台', roles: ['ADMIN'] }
         },
         {
-          path: 'market/:assetId',
+          path: 'market/:assetId?',
           name: 'market',
           component: () => import('../views/MarketView.vue'),
           meta: { title: '标的行情', roles: ['USER'] }

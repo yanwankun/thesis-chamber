@@ -6,7 +6,7 @@ import com.baomidou.mybatisplus.annotation.TableName;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
-/** 069/070：K线行；1H/4H/1D 落库，1M/1Y 查询时由 1D 派生。 */
+/** 069/070：K线行；5M/1H/4H/1D 落库，1M/1Y 查询时由 1D 派生。 */
 @TableName("mkt_kline")
 public class MktKline {
     @TableId(type = IdType.AUTO)
